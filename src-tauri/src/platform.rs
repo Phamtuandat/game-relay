@@ -354,7 +354,7 @@ impl StartupPreference {
     }
 }
 
-fn submit(command: &mut Command) -> io::Result<()> {
+pub(crate) fn submit(command: &mut Command) -> io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

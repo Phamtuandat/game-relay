@@ -2,16 +2,17 @@ import { StrictMode, type CSSProperties, type ReactNode, useCallback, useEffect,
 import { createRoot } from 'react-dom/client';
 import { listen } from '@tauri-apps/api/event';
 import {
-  ArrowLeftRight, ArrowUpRight, Check, ChevronDown, CircleAlert, CloudDownload, Download, ExternalLink,
+  ArrowUpRight, Check, ChevronDown, CircleAlert, CloudDownload, Download, ExternalLink,
   Gamepad2, HardDrive, LayoutGrid, LibraryBig, List, LoaderCircle, Menu, Play, Plus, RefreshCw, Search,
   Settings, X,
 } from 'lucide-react';
 import '@fontsource-variable/manrope';
 import '@fontsource/space-mono/400.css';
 import {
-  artworkBase, demoSnapshot, desktop, emptySnapshot, errorText, libraryApi,
-  type Account, type Game, type Snapshot,
+  artworkBase, clients, demoSnapshot, desktop, emptySnapshot, errorText, libraryApi,
+  type Account, type Client, type Game, type Snapshot,
 } from './model';
+import brandIcon from '../src-tauri/icons/128x128.png';
 import './styles.css';
 
 type Scope = 'all' | 'installed';
@@ -26,17 +27,21 @@ function Avatar({ account, index, small = false }: { account: Account; index: nu
   return <span className={`avatar avatar-${index % 4}${small ? ' avatar-small' : ''}`} aria-hidden="true">{initials}</span>;
 }
 
+function ClientMark({ client }: { client: Client }) {
+  return <span className={`client-mark client-${client}`} aria-hidden="true">{clients[client].mark}</span>;
+}
+
 function Art({ game, hero = false }: { game: Game; hero?: boolean }) {
   const art = hero ? 'library_hero.jpg' : 'library_600x900.jpg';
-  const base = `${artworkBase}/${game.appId}`;
-  const urls = [`${base}/${art}`, `${base}/header.jpg`];
+  const artworkId = game.artworkAppId ?? game.appId;
+  const urls = artworkId ? [`${artworkBase}/${artworkId}/${art}`, `${artworkBase}/${artworkId}/header.jpg`] : [];
   const [source, setSource] = useState(0);
-  const hue = (game.appId * 29) % 360;
+  const hue = artworkId ? (artworkId * 29) % 360 : undefined;
   return (
-    <div className={`art ${hero ? 'art-hero' : ''}`} style={{ '--art-hue': hue } as CSSProperties} aria-hidden="true">
+    <div className={`art client-${game.client} ${hero ? 'art-hero' : ''}`} style={{ '--art-hue': hue } as CSSProperties} aria-hidden="true">
       {source < urls.length
         ? <img src={urls[source]} alt="" loading={hero ? 'eager' : 'lazy'} draggable={false} onError={() => setSource(index => index + 1)} />
-        : <Gamepad2 className="art-placeholder" size={hero ? 112 : 44} strokeWidth={1.1} />}
+        : <div className="art-placeholder"><Gamepad2 size={hero ? 65 : 42} strokeWidth={1.35} /><span>{clients[game.client].name}</span></div>}
     </div>
   );
 }
@@ -117,7 +122,7 @@ function LibrarySettings({ data, demo, close, refresh, exitDemo }: {
       <button className="icon-button" onClick={close} disabled={busy} aria-label="Close settings"><X size={18} /></button>
     </div>
     <h2>Library settings</h2>
-    <p className="modal-copy">Steam saves your accounts on this device. Import a library to see the games that Steam hasn’t saved locally.</p>
+    <p className="modal-copy">Sync your Steam accounts to add uninstalled games. Game Relay discovers installed games from your other supported clients automatically.</p>
     {data.accounts.length > 0 ? <>
       <div className="settings-accounts">
         {data.accounts.map((account, index) => <div className="settings-account" key={account.id}>
@@ -138,7 +143,7 @@ function LibrarySettings({ data, demo, close, refresh, exitDemo }: {
         </label>
         {tab === 'sync' ? <label className="field">Steam Web API key
           <input type="password" value={key} placeholder={demo ? 'Optional in preview' : 'Enter your 32-character key'} autoComplete="off" spellCheck={false} onChange={event => setKey(event.target.value)} disabled={busy} required={!demo} />
-          <span className="field-hint">Steam decides which libraries a key can read. Relay keeps the key in this dialog only.</span>
+          <span className="field-hint">Steam decides which libraries a key can read. Game Relay keeps the key in this dialog only.</span>
         </label> : <label className="field">Steam App IDs
           <textarea value={input} onChange={event => setInput(event.target.value)} placeholder={'1145360, Hades\n367520, Hollow Knight'} disabled={busy} required={!demo} rows={4} />
           <span className="field-hint">Enter one App ID per line. Add a comma and the title to name a game.</span>
@@ -150,7 +155,7 @@ function LibrarySettings({ data, demo, close, refresh, exitDemo }: {
         </div>
       </form>
     </> : <div className="settings-empty">
-      <p>{data.steamFound ? 'Open Steam and sign in to each account with Remember me selected. Then refresh Relay.' : 'Install the Steam desktop app and sign in to make your accounts available in Relay.'}</p>
+      <p>{data.steamFound ? 'Open Steam and sign in to each account with Remember me selected. Then refresh Game Relay.' : 'Install the Steam desktop app and sign in to make your accounts available in Game Relay.'}</p>
       <button className="button primary" onClick={() => void open(data.steamFound ? 'steam' : 'download')}>{data.steamFound ? 'Open Steam' : 'Get Steam'}<ExternalLink size={15} /></button>
     </div>}
     {message && <p className={`settings-message ${message.kind}`} role="status">{message.text}</p>}
@@ -164,6 +169,7 @@ function App() {
   const [demo, setDemo] = useState(!desktop);
   const [scope, setScope] = useState<Scope>('all');
   const [selected, setSelected] = useState<string>();
+  const [client, setClient] = useState<Client>();
   const [sort, setSort] = useState<Sort>('recent');
   const [layout, setLayout] = useState<Layout>('grid');
   const [query, setQuery] = useState('');
@@ -175,7 +181,7 @@ function App() {
   const [progress, setProgress] = useState(1);
   const [toast, setToast] = useState<Toast>();
   const search = useRef<HTMLInputElement>(null);
-  const launchBusy = useRef(false);
+  const launchBusy = useRef<string | null>(null);
   const readVersion = useRef(0);
 
   const refresh = useCallback(async (visible = false) => {
@@ -187,7 +193,7 @@ function App() {
       if (version !== readVersion.current) return;
       setData(latest);
       setSelected(id => latest.accounts.some(account => account.id === id) ? id : undefined);
-      if (latest.notice && visible) setToast({ text: latest.notice, kind: 'error' });
+      setClient(current => current && latest.clients.includes(current) ? current : undefined);
     } catch (error) {
       if (version === readVersion.current) setToast({ text: errorText(error), kind: 'error' });
     } finally {
@@ -204,8 +210,8 @@ function App() {
 
   useEffect(() => {
     if (!desktop || demo) return;
-    const stop = listen<{ appId: number; stage: number }>('launch-progress', event => {
-      if (launchBusy.current) setProgress(event.payload.stage);
+    const stop = listen<{ gameId: string; stage: number }>('launch-progress', event => {
+      if (launchBusy.current === event.payload.gameId) setProgress(event.payload.stage);
     });
     return () => { void stop.then(unlisten => unlisten()).catch(() => {}); };
   }, [demo]);
@@ -231,15 +237,21 @@ function App() {
   const active = data.accounts.find(account => account.id === data.currentAccountId);
   const account = data.accounts.find(account => account.id === selected);
   const installedCount = data.games.filter(game => game.installed).length;
-  const games = data.games.filter(game => (scope !== 'installed' || game.installed) && (!selected || game.accounts.some(owner => owner.id === selected)));
+  const clientCounts = data.games.reduce<Partial<Record<Client, number>>>((counts, game) => {
+    counts[game.client] = (counts[game.client] ?? 0) + 1;
+    return counts;
+  }, {});
+  const clientCount = Object.keys(clientCounts).length;
+  const games = data.games.filter(game => (scope !== 'installed' || game.installed) && (!client || game.client === client) && (!selected || game.accounts.some(owner => owner.id === selected)));
+  const section = account?.name ?? (client ? clients[client].name : scope === 'installed' ? 'Installed' : 'All games');
   const matchesQuery = query.trim().toLowerCase();
-  const shown = games.filter(game => !matchesQuery || game.name.toLowerCase().includes(matchesQuery) || String(game.appId) === matchesQuery);
+  const shown = games.filter(game => !matchesQuery || game.name.toLowerCase().includes(matchesQuery) || (game.appId !== null && String(game.appId) === matchesQuery));
   shown.sort((left, right) => {
     if (sort === 'recent' && left.lastPlayed !== right.lastPlayed) return right.lastPlayed - left.lastPlayed;
     if (sort === 'installed' && left.installed !== right.installed) return Number(right.installed) - Number(left.installed);
     return left.name.localeCompare(right.name);
   });
-  const featured = !matchesQuery && !selected && scope === 'all' ? data.games.find(game => game.lastPlayed > 0 && game.installed) : undefined;
+  const featured = !matchesQuery && !selected && !client && scope === 'all' ? data.games.find(game => game.lastPlayed > 0 && game.installed) : undefined;
   const ownerAccounts = (game: Game) => {
     const owners = data.accounts.filter(account => game.accounts.some(owner => owner.id === account.id));
     return [...owners].sort((left, right) => Number(right.id === active?.id) - Number(left.id === active?.id));
@@ -247,7 +259,7 @@ function App() {
 
   async function launch(game: Game) {
     if (launchBusy.current) return;
-    launchBusy.current = true;
+    launchBusy.current = game.id;
     setToast(undefined);
     setProgress(1);
     setLoading(game);
@@ -262,23 +274,27 @@ function App() {
         if (owner) setData(current => ({ ...current, currentAccountId: owner.id }));
         setToast({ text: `${game.name} · ${game.installed ? 'launch' : 'install'} preview complete`, kind: 'success' });
       } else {
-        const result = await libraryApi.launch(game.appId);
-        setData(current => ({ ...current, currentAccountId: result.accountId, steamRunning: true }));
-        setToast({ text: result.installed ? `Launch sent to Steam for ${game.name}` : `Install request sent to Steam for ${game.name}`, kind: 'success' });
-        void refresh();
+        const result = await libraryApi.launch(game.id);
+        if (result.accountId) {
+          setData(current => ({ ...current, currentAccountId: result.accountId, steamRunning: true }));
+          void refresh();
+        }
+        const action = result.installed ? 'Launch' : 'Install request';
+        setToast({ text: `${action} sent to ${clients[game.client].name} for ${game.name}`, kind: 'success' });
       }
     } catch (error) {
-      setToast({ text: errorText(error), kind: 'error', steamAction: data.steamFound });
+      setToast({ text: errorText(error), kind: 'error', steamAction: game.client === 'steam' && data.steamFound });
       void refresh();
     } finally {
       setLoading(undefined);
-      launchBusy.current = false;
+      launchBusy.current = null;
     }
   }
 
-  function navigate(nextScope: Scope, id?: string) {
+  function navigate(nextScope: Scope, id?: string, nextClient?: Client) {
     setScope(nextScope);
     setSelected(id);
+    setClient(nextClient);
     setQuery('');
     setMobileNav(false);
   }
@@ -299,20 +315,27 @@ function App() {
 
   return <div className="app-shell">
     <aside className={`sidebar${mobileNav ? ' mobile-open' : ''}`}>
-      <button className="brand" onClick={() => navigate('all')} aria-label="Relay home">
-        <span className="brand-mark"><ArrowLeftRight size={21} strokeWidth={2.6} /></span>
-        <span className="brand-copy"><strong>Relay<span>.</span></strong><small>STEAM LIBRARY</small></span>
+      <button className="brand" onClick={() => navigate('all')} aria-label="Game Relay home">
+        <img className="brand-mark" src={brandIcon} alt="" />
+        <span className="brand-copy"><strong>Game Relay</strong></span>
       </button>
       <nav aria-label="Library navigation" className="navigation">
         <p className="nav-heading">LIBRARY</p>
-        <button className={`nav-item${scope === 'all' && !selected ? ' selected' : ''}`} aria-pressed={scope === 'all' && !selected} onClick={() => navigate('all')} title="All games">
+        <button className={`nav-item${scope === 'all' && !selected && !client ? ' selected' : ''}`} aria-pressed={scope === 'all' && !selected && !client} onClick={() => navigate('all')} title="All games">
           <LibraryBig size={17} /><span className="nav-label">All games</span><small>{number.format(data.games.length)}</small>
         </button>
         <button className={`nav-item${scope === 'installed' ? ' selected' : ''}`} aria-pressed={scope === 'installed'} onClick={() => navigate('installed')} title="Installed">
           <HardDrive size={17} /><span className="nav-label">Installed</span><small>{number.format(installedCount)}</small>
         </button>
+        <div className="account-navigation client-navigation">
+          <p className="nav-heading">CLIENTS</p>
+          {data.clients.map(source => <button className={`nav-item${client === source ? ' selected' : ''}`} key={source}
+            aria-pressed={client === source} onClick={() => navigate('all', undefined, source)} title={clients[source].name}>
+            <ClientMark client={source} /><span className="nav-label">{clients[source].name}</span><small>{clientCounts[source] ?? 0}</small>
+          </button>)}
+        </div>
         <div className="account-navigation">
-          <div className="account-heading"><p className="nav-heading">ACCOUNTS</p><button className="tiny-button" title="Library settings" aria-label="Manage Steam accounts" onClick={() => setSettings(true)}><Plus size={15} /></button></div>
+          <div className="account-heading"><p className="nav-heading">STEAM ACCOUNTS</p><button className="tiny-button" title="Library settings" aria-label="Manage Steam accounts" onClick={() => setSettings(true)}><Plus size={15} /></button></div>
           {data.accounts.map((profile, index) => <button className={`account-item${selected === profile.id ? ' selected' : ''}`} key={profile.id}
             aria-pressed={selected === profile.id} title={profile.name} onClick={() => navigate('all', profile.id)}>
             <Avatar account={profile} index={index} />
@@ -331,7 +354,7 @@ function App() {
     <main className="workspace">
       <header className="topbar">
         <button className="icon-button mobile-menu" onClick={() => setMobileNav(!mobileNav)} aria-label="Open navigation"><Menu size={20} /></button>
-        <div className="breadcrumbs"><span>Library</span><span className="crumb-slash">/</span><strong>{account?.name ?? (scope === 'installed' ? 'Installed' : 'All games')}</strong></div>
+        <div className="breadcrumbs"><span>Library</span><span className="crumb-slash">/</span><strong>{section}</strong></div>
         <div className="top-actions">
           <label className="search-box"><Search size={17} /><input ref={search} value={query} onChange={event => setQuery(event.target.value)} onKeyDown={event => { if (event.key === 'Escape') setQuery(''); }} placeholder="Search games…" aria-label="Search games" />
             {query ? <button className="tiny-button" aria-label="Clear search" onClick={() => { setQuery(''); search.current?.focus(); }}><X size={15} /></button> : <kbd>{navigator.platform.toLowerCase().includes('mac') ? '⌘' : 'Ctrl'} K</kbd>}
@@ -341,27 +364,28 @@ function App() {
       </header>
       <div className="content">
         <div className="page-heading">
-          <div><h1>{account ? account.name : scope === 'installed' ? 'Installed games' : 'Game library'}</h1>
-            <p>{scope === 'all' && !account ? `${number.format(data.games.length)} ${data.games.length === 1 ? 'game' : 'games'} across ${data.accounts.length} Steam ${data.accounts.length === 1 ? 'account' : 'accounts'}` : `${number.format(games.length)} ${games.length === 1 ? 'game' : 'games'} in this library`}</p>
+          <div><h1>{account || client ? section : scope === 'installed' ? 'Installed games' : 'Game library'}</h1>
+            <p>{number.format(games.length)} {games.length === 1 ? 'game' : 'games'}{!client && !account && scope === 'all' && clientCount > 0 ? ` across ${clientCount} ${clientCount === 1 ? 'client' : 'clients'}` : ''}</p>
           </div>
-          <div className={`steam-status${data.steamRunning ? ' online' : ''}`}><span />{data.steamRunning ? 'Steam running' : data.steamFound ? 'Steam closed' : 'Steam unavailable'}</div>
+          {(client === 'steam' || account) && <div className={`steam-status${data.steamRunning ? ' online' : ''}`}><span />{data.steamRunning ? 'Steam running' : data.steamFound ? 'Steam closed' : 'Steam unavailable'}</div>}
         </div>
+        {data.notice && <p className="library-notice" role="status"><CircleAlert size={16} />{data.notice}</p>}
         {featured && <section className="hero" aria-label={`Continue playing ${featured.name}`}>
-          <Art key={featured.appId} game={featured} hero />
+          <Art key={featured.id} game={featured} hero />
           <div className="hero-shade" />
           <div className="hero-content">
             <span className="hero-kicker"><span />LAST PLAYED</span>
             <h2>{featured.name}</h2>
-            <p><HardDrive size={15} /> Installed {ownerAccounts(featured)[0] && <><span className="metadata-dot" /> {ownerAccounts(featured)[0].name}</>}</p>
+            <p><ClientMark client={featured.client} /> {clients[featured.client].name} {ownerAccounts(featured)[0] && <><span className="metadata-dot" /> {ownerAccounts(featured)[0].name}</>}</p>
             <button className="button primary hero-play" onClick={() => void launch(featured)}><Play size={16} fill="currentColor" />Play game</button>
           </div>
         </section>}
-        {(ready && !data.accounts.length && !data.games.length) ? <section className="empty-panel connect">
+        {(ready && !data.accounts.length && !data.games.length && !client && scope === 'all') ? <section className="empty-panel connect">
           <div className="empty-icon"><Gamepad2 size={32} strokeWidth={1.5} /></div>
-          <h2>{data.steamFound ? 'Add your Steam accounts' : 'Connect your Steam library'}</h2>
-          <p>{data.steamFound ? 'Sign in to each account in Steam with Remember me selected, then refresh your library.' : 'Install the Steam desktop app and sign in to bring your games into Relay.'}</p>
+          <h2>Your library is empty</h2>
+          <p>Install a game from a supported client, or add your saved Steam accounts, then refresh your library.</p>
           <div className="empty-actions">
-            <button className="button primary" onClick={() => data.steamFound ? void openSteam() : void libraryApi.openPage('download').catch(error => setToast({ text: errorText(error), kind: 'error' }))}>{data.steamFound ? 'Open Steam' : 'Get Steam'}<ArrowUpRight size={16} /></button>
+            <button className="button primary" onClick={() => void refresh(true)} disabled={refreshing}><RefreshCw size={16} className={refreshing ? 'spin' : ''} />Refresh library</button>
             <button className="button secondary" onClick={() => toggleDemo(true)}>Explore preview</button>
           </div>
         </section> : <section className="collection" aria-label="Games">
@@ -375,12 +399,12 @@ function App() {
               </div>
             </div>
           </div>
-          {!ready ? <div className="empty-panel"><LoaderCircle className="spin" size={29} /><h2>Reading your Steam library</h2></div> : shown.length > 0 ? <div className={`game-grid ${layout === 'list' ? 'game-list' : ''}`}>
+          {!ready ? <div className="empty-panel"><LoaderCircle className="spin" size={29} /><h2>Finding installed games</h2></div> : shown.length > 0 ? <div className={`game-grid ${layout === 'list' ? 'game-list' : ''}`}>
             {shown.map(game => {
               const owners = ownerAccounts(game);
               const primary = owners[0];
               const action = game.installed ? 'Play' : 'Install';
-              return <button className="game-card" key={game.appId} onClick={() => void launch(game)} aria-label={`${action} ${game.name}`}>
+              return <button className="game-card" key={game.id} onClick={() => void launch(game)} aria-label={`${action} ${game.name}`}>
                 <div className="game-art">
                   <Art game={game} />
                   <span className="card-status" title={game.installed ? 'Installed' : 'Not installed'}>{game.installed ? <Check size={13} strokeWidth={2.8} /> : <Download size={13} strokeWidth={2.4} />}</span>
@@ -388,7 +412,7 @@ function App() {
                 </div>
                 <div className="game-details" title={game.name}>
                   <h3>{game.name}</h3>
-                  <span className="game-owner">{primary ? <><Avatar account={primary} index={data.accounts.findIndex(profile => profile.id === primary.id)} small /><span>{primary.name}</span>{owners.length > 1 && <span className="more-owners" title={owners.slice(1).map(owner => owner.name).join(', ')}>+{owners.length - 1}</span>}</> : <><Gamepad2 size={14} /><span>Account unassigned</span></>}</span>
+                  <span className="game-owner">{primary ? <><Avatar account={primary} index={data.accounts.findIndex(profile => profile.id === primary.id)} small /><span title={`${clients[game.client].name} · ${primary.name}`}>{primary.name}</span>{owners.length > 1 && <span className="more-owners" title={owners.slice(1).map(owner => owner.name).join(', ')}>+{owners.length - 1}</span>}</> : <><ClientMark client={game.client} /><span>{clients[game.client].name}</span></>}</span>
                 </div>
                 {layout === 'list' && <span className="row-action">{game.installed ? <Play size={15} /> : <Download size={15} />}{action}</span>}
               </button>;
@@ -396,15 +420,15 @@ function App() {
           </div> : <div className="empty-panel filtered">
             <div className="empty-icon">{matchesQuery ? <Search size={27} /> : <LibraryBig size={27} />}</div>
             <h2>{matchesQuery ? 'No games match your search' : scope === 'installed' ? 'No games installed' : 'No games in this library yet'}</h2>
-            <p>{matchesQuery ? 'Try a different name or Steam App ID.' : scope === 'installed' ? 'Browse all games to find something to install.' : 'Sync the Steam library or import games for this account.'}</p>
-            {matchesQuery ? <button className="button secondary" onClick={() => setQuery('')}>Clear search</button> : scope === 'installed' ? <button className="button secondary" onClick={() => navigate('all')}>Show all games</button> : <button className="button primary" onClick={() => setSettings(true)}>Library settings</button>}
+            <p>{matchesQuery ? 'Try a different name or Steam App ID.' : scope === 'installed' ? 'Browse all games to find something to install.' : client && client !== 'steam' ? `Install a game with ${clients[client].name}, then refresh the library.` : 'Sync a Steam library or import games by App ID.'}</p>
+            {matchesQuery ? <button className="button secondary" onClick={() => setQuery('')}>Clear search</button> : scope === 'installed' ? <button className="button secondary" onClick={() => navigate('all')}>Show all games</button> : client && client !== 'steam' ? <button className="button secondary" onClick={() => void refresh(true)} disabled={refreshing}>Refresh library</button> : <button className="button primary" onClick={() => setSettings(true)}>Library settings</button>}
           </div>}
         </section>}
       </div>
     </main>
     {settings && <LibrarySettings data={data} demo={demo} close={() => setSettings(false)} refresh={() => refresh(true)} exitDemo={() => toggleDemo(false)} />}
     {loading && <Modal label={`Loading ${loading.name}`} className="launch-modal">
-      <Art key={loading.appId} game={loading} hero />
+      <Art key={loading.id} game={loading} hero />
       <div className="launch-shade" />
       <div className="launch-content" role="status" aria-live="polite">
         <LoaderCircle size={30} className="spin" />

@@ -1,4 +1,5 @@
 use crate::{
+    clients::{Client, InstalledGame},
     platform::{ClientStatus, Steam},
     vdf,
 };
@@ -50,6 +51,7 @@ pub struct Snapshot {
     pub steam_running: bool,
     pub current_account_id: Option<String>,
     pub accounts: Vec<Account>,
+    pub clients: Vec<Client>,
     pub games: Vec<Game>,
     pub notice: Option<String>,
 }
@@ -57,7 +59,9 @@ pub struct Snapshot {
 #[derive(Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Game {
-    pub app_id: u32,
+    pub id: String,
+    pub client: Client,
+    pub app_id: Option<u32>,
     pub name: String,
     pub installed: bool,
     pub accounts: Vec<GameAccount>,
@@ -73,6 +77,16 @@ pub struct GameAccount {
 }
 
 impl Game {
+    pub fn installed(game: &InstalledGame) -> Self {
+        Self {
+            id: game.id.clone(),
+            client: game.client,
+            name: game.name.clone(),
+            installed: true,
+            ..Self::default()
+        }
+    }
+
     fn associate(&mut self, id: &str, confirmed: bool, last_played: u64) {
         self.last_played = self.last_played.max(last_played);
         match self.accounts.iter_mut().find(|account| account.id == id) {
@@ -178,7 +192,7 @@ pub fn snapshot(steam: &Steam, cache: &Cache) -> Result<Snapshot, String> {
         current_account_id: current.map(|account| account.id.clone()),
         accounts,
         games,
-        notice: None,
+        ..Snapshot::default()
     })
 }
 
@@ -289,7 +303,8 @@ pub fn collect_games(steam: &Steam, accounts: &[SavedAccount], cache: &Cache) ->
 
 fn entry(games: &mut BTreeMap<u32, Game>, id: u32) -> &mut Game {
     games.entry(id).or_insert_with(|| Game {
-        app_id: id,
+        id: format!("steam:{id}"),
+        app_id: Some(id),
         name: format!("Steam App {id}"),
         ..Game::default()
     })

@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod clients;
 mod library;
 mod platform;
 mod vdf;
@@ -8,6 +9,7 @@ use library::{Cache, Snapshot};
 use platform::Steam;
 use serde::Serialize;
 use std::{
+    collections::BTreeMap,
     fs, io,
     path::PathBuf,
     sync::Mutex,
@@ -21,19 +23,21 @@ use tauri_plugin_opener::OpenerExt;
 struct State {
     launch: Mutex<()>,
     cache: Mutex<()>,
+    scan: Mutex<()>,
+    launch_targets: Mutex<BTreeMap<String, clients::LaunchTarget>>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct LaunchResult {
-    account_id: String,
+    account_id: Option<String>,
     installed: bool,
 }
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Progress {
-    app_id: u32,
+    game_id: String,
     stage: u8,
 }
 
@@ -47,9 +51,11 @@ fn cache_path(app: &AppHandle) -> Result<PathBuf, String> {
 fn read_cache(path: &PathBuf) -> Result<Cache, String> {
     match fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
-            .map_err(|_| "The saved Relay libraries couldn’t be read.".into()),
+            .map_err(|_| "The saved Game Relay libraries couldn’t be read.".into()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Cache::default()),
-        Err(error) => Err(format!("Could not read Relay’s saved libraries. {error}")),
+        Err(error) => Err(format!(
+            "Could not read Game Relay’s saved libraries. {error}"
+        )),
     }
 }
 
@@ -58,18 +64,18 @@ fn update_cache(app: &AppHandle, update: impl FnOnce(&mut Cache)) -> Result<(), 
     let _guard = state
         .cache
         .lock()
-        .map_err(|_| "The library is unavailable. Restart Relay and try again.")?;
+        .map_err(|_| "The library is unavailable. Restart Game Relay and try again.")?;
     let path = cache_path(app)?;
     let mut cache = read_cache(&path)?;
     update(&mut cache);
     let bytes = serde_json::to_vec(&cache).map_err(|error| error.to_string())?;
-    fs::create_dir_all(path.parent().ok_or("Missing Relay data directory.")?)
+    fs::create_dir_all(path.parent().ok_or("Missing Game Relay data directory.")?)
         .and_then(|_| vdf::atomic_write(&path, &bytes))
-        .map_err(|error| format!("Could not save Relay’s libraries. {error}"))
+        .map_err(|error| format!("Could not save Game Relay’s libraries. {error}"))
 }
 
 fn detected() -> Result<Steam, String> {
-    Steam::detect().ok_or_else(|| "Relay couldn’t find the Steam desktop app.".into())
+    Steam::detect().ok_or_else(|| "Game Relay couldn’t find the Steam desktop app.".into())
 }
 
 fn ensure_account(id: &str) -> Result<(), String> {
@@ -84,15 +90,48 @@ fn ensure_account(id: &str) -> Result<(), String> {
 #[tauri::command]
 async fn library_snapshot(app: AppHandle) -> Result<Snapshot, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let Some(steam) = Steam::detect() else {
-            return Ok(Snapshot::default());
+        let state = app.state::<State>();
+        let _guard = state
+            .scan
+            .lock()
+            .map_err(|_| "The library scan is unavailable.")?;
+        let mut notices = Vec::new();
+        let mut snapshot = if let Some(steam) = Steam::detect() {
+            let cache = match cache_path(&app).and_then(|path| read_cache(&path)) {
+                Ok(cache) => cache,
+                Err(error) => {
+                    notices.push(error);
+                    Cache::default()
+                }
+            };
+            match library::snapshot(&steam, &cache) {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    notices.push(error);
+                    Snapshot {
+                        steam_found: true,
+                        ..Snapshot::default()
+                    }
+                }
+            }
+        } else {
+            Snapshot::default()
         };
-        let (cache, notice) = match read_cache(&cache_path(&app)?) {
-            Ok(cache) => (cache, None),
-            Err(error) => (Cache::default(), Some(error)),
-        };
-        let mut snapshot = library::snapshot(&steam, &cache)?;
-        snapshot.notice = notice;
+        let (installed, notice) = clients::installed();
+        notices.extend(notice);
+        snapshot.clients = clients::supported();
+        snapshot
+            .games
+            .extend(installed.iter().map(library::Game::installed));
+        snapshot.notice = (!notices.is_empty()).then(|| notices.join("\n"));
+        let targets = installed
+            .into_iter()
+            .map(|game| (game.id, game.launch))
+            .collect();
+        *state
+            .launch_targets
+            .lock()
+            .map_err(|_| "The installed game list is unavailable.")? = targets;
         Ok(snapshot)
     })
     .await
@@ -161,22 +200,51 @@ fn open_steam_page(app: AppHandle, page: &str) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn launch_game(app: AppHandle, app_id: u32) -> Result<LaunchResult, String> {
-    tauri::async_runtime::spawn_blocking(move || launch(&app, app_id))
+async fn launch_game(app: AppHandle, game_id: String) -> Result<LaunchResult, String> {
+    tauri::async_runtime::spawn_blocking(move || launch(&app, &game_id))
         .await
         .map_err(|error| error.to_string())?
 }
 
-fn launch(app: &AppHandle, app_id: u32) -> Result<LaunchResult, String> {
+fn launch(app: &AppHandle, game_id: &str) -> Result<LaunchResult, String> {
     let state = app.state::<State>();
     let _guard = state
         .launch
         .try_lock()
         .map_err(|_| "A game is already loading.")?;
-    let steam = detected()?;
-    let cache = read_cache(&cache_path(app)?).unwrap_or_default();
-    run_game(&steam, &cache, app_id, |stage| {
-        let _ = app.emit("launch-progress", Progress { app_id, stage });
+    let progress = |stage| {
+        let _ = app.emit(
+            "launch-progress",
+            Progress {
+                game_id: game_id.to_owned(),
+                stage,
+            },
+        );
+    };
+    if let Some(id) = game_id.strip_prefix("steam:") {
+        let app_id = id
+            .parse::<u32>()
+            .ok()
+            .filter(|id| *id > 0)
+            .ok_or("Invalid Steam App ID.")?;
+        let steam = detected()?;
+        let cache = read_cache(&cache_path(app)?).unwrap_or_default();
+        return run_game(&steam, &cache, app_id, progress);
+    }
+    let target = state
+        .launch_targets
+        .lock()
+        .map_err(|_| "The installed game list is unavailable.")?
+        .get(game_id)
+        .cloned()
+        .ok_or("This game is no longer in the library. Refresh and try again.")?;
+    progress(3);
+    target
+        .open()
+        .map_err(|error| format!("The game client couldn’t open this installation. {error}"))?;
+    Ok(LaunchResult {
+        account_id: None,
+        installed: true,
     })
 }
 
@@ -192,7 +260,7 @@ fn run_game(
     let current = library::current_account(&status, &accounts);
     let game = library::collect_games(steam, &accounts, cache)
         .into_iter()
-        .find(|game| game.app_id == app_id)
+        .find(|game| game.app_id == Some(app_id))
         .ok_or("This game is no longer in the library. Refresh and try again.")?;
     let target = library::choose_account(&game, &accounts, current).ok_or(
         "Assign this game to a saved Steam account in Library settings, or sign in to Steam first.",
@@ -259,7 +327,7 @@ fn run_game(
         .open_game(app_id, game.installed)
         .map_err(|error| format!("Steam couldn’t open {}. {error}", game.name))?;
     Ok(LaunchResult {
-        account_id: target.id.clone(),
+        account_id: Some(target.id.clone()),
         installed: game.installed,
     })
 }
@@ -339,5 +407,5 @@ fn main() {
             launch_game
         ])
         .run(tauri::generate_context!())
-        .expect("Could not start Relay");
+        .expect("Could not start Game Relay");
 }

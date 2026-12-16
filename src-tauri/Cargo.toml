@@ -1,8 +1,8 @@
 [package]
-name = "steam-relay"
-version = "0.1.0"
+name = "game-relay"
+version = "0.2.0"
 edition = "2021"
-description = "A unified launcher for Steam accounts"
+description = "A unified desktop game launcher"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -11,12 +11,16 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = [] }
 tauri-plugin-single-instance = "2"
 tauri-plugin-opener = "2"
-dirs = "6"
+open = "5"
 reqwest = { version = "0.12", default-features = false, features = ["default-tls", "json", "system-proxy"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sysinfo = { version = "0.37", default-features = false, features = ["system"] }
 tempfile = "3"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+dirs = "6"
+
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"
+windows = { version = "0.61", features = ["Win32_System_Com", "Win32_UI_Shell"] }

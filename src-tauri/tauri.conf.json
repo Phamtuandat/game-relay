@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Relay",
-  "version": "0.1.0",
+  "productName": "Game Relay",
+  "version": "0.2.0",
   "identifier": "com.relaygames.steamrelay",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -11,7 +11,7 @@
   },
   "app": {
     "windows": [
-      { "label": "main", "title": "Relay", "width": 1280, "height": 900, "minWidth": 760, "minHeight": 600, "center": true, "backgroundColor": "#15171c" }
+      { "label": "main", "title": "Game Relay", "width": 1280, "height": 900, "minWidth": 760, "minHeight": 600, "center": true, "backgroundColor": "#15171c" }
     ],
     "security": {
       "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self' https://shared.fastly.steamstatic.com https://shared.akamai.steamstatic.com https://cdn.cloudflare.steamstatic.com; font-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; object-src 'none'; base-uri 'none'"
@@ -22,6 +22,6 @@
     "macOS": { "minimumSystemVersion": "12.3" },
     "targets": "all",
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"],
-    "shortDescription": "One library for your Steam accounts"
+    "shortDescription": "One library for your PC and Mac games"
   }
 }
