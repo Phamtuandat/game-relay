@@ -1,21 +1,17 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod artwork;
 mod clients;
 mod library;
 mod platform;
+mod saves;
+mod steam_launch;
 mod vdf;
 
 use library::{Cache, Snapshot};
 use platform::Steam;
 use serde::Serialize;
-use std::{
-    collections::BTreeMap,
-    fs, io,
-    path::PathBuf,
-    sync::Mutex,
-    thread,
-    time::{Duration, Instant},
-};
+use std::{collections::BTreeMap, fs, io, path::PathBuf, sync::Mutex};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_opener::OpenerExt;
 
@@ -104,16 +100,14 @@ async fn library_snapshot(app: AppHandle) -> Result<Snapshot, String> {
                     Cache::default()
                 }
             };
-            match library::snapshot(&steam, &cache) {
-                Ok(snapshot) => snapshot,
-                Err(error) => {
-                    notices.push(error);
-                    Snapshot {
-                        steam_found: true,
-                        ..Snapshot::default()
-                    }
+            let mut snapshot = library::snapshot(&steam, &cache);
+            notices.extend(snapshot.notice.take());
+            for game in &snapshot.games {
+                if let Some(id) = game.app_id.filter(|_| game.download.is_some()) {
+                    steam_launch::watch(&app, steam.clone(), id, steam_launch::Watch::Download);
                 }
             }
+            snapshot
         } else {
             Snapshot::default()
         };
@@ -132,6 +126,7 @@ async fn library_snapshot(app: AppHandle) -> Result<Snapshot, String> {
             .launch_targets
             .lock()
             .map_err(|_| "The installed game list is unavailable.")? = targets;
+        artwork::populate(&app, &mut snapshot.games);
         Ok(snapshot)
     })
     .await
@@ -146,10 +141,12 @@ async fn sync_library(
 ) -> Result<usize, String> {
     ensure_account(&account_id)?;
     let games = library::fetch_owned(&api_key, &account_id).await?;
+    let ids: Vec<_> = games.iter().map(|game| game.appid).collect();
     let count = games.len();
     update_cache(&app, |cache| {
         cache.synced.insert(account_id, games);
     })?;
+    artwork::enqueue(&app, ids);
     Ok(count)
 }
 
@@ -157,6 +154,7 @@ async fn sync_library(
 async fn import_games(app: AppHandle, account_id: String, input: String) -> Result<usize, String> {
     ensure_account(&account_id)?;
     let games = library::parse_manual(&input)?;
+    let ids: Vec<_> = games.iter().map(|game| game.appid).collect();
     let count = games.len();
     update_cache(&app, |cache| {
         let previous = cache.manual.entry(account_id).or_default();
@@ -168,6 +166,7 @@ async fn import_games(app: AppHandle, account_id: String, input: String) -> Resu
             }
         }
     })?;
+    artwork::enqueue(&app, ids);
     Ok(count)
 }
 
@@ -180,7 +179,7 @@ async fn open_steam(app: AppHandle) -> Result<(), String> {
             .try_lock()
             .map_err(|_| "A game is already loading.")?;
         detected()?
-            .start(false)
+            .foreground()
             .map_err(|error| format!("Could not open Steam. {error}"))
     })
     .await
@@ -229,7 +228,7 @@ fn launch(app: &AppHandle, game_id: &str) -> Result<LaunchResult, String> {
             .ok_or("Invalid Steam App ID.")?;
         let steam = detected()?;
         let cache = read_cache(&cache_path(app)?).unwrap_or_default();
-        return run_game(&steam, &cache, app_id, progress);
+        return steam_launch::run(app, &steam, &cache, app_id, progress);
     }
     let target = state
         .launch_targets
@@ -248,146 +247,6 @@ fn launch(app: &AppHandle, game_id: &str) -> Result<LaunchResult, String> {
     })
 }
 
-fn run_game(
-    steam: &Steam,
-    cache: &Cache,
-    app_id: u32,
-    progress: impl Fn(u8),
-) -> Result<LaunchResult, String> {
-    let status = steam.status();
-    let accounts = library::saved_accounts(steam)
-        .map_err(|error| format!("Could not read Steam’s saved accounts. {error}"))?;
-    let current = library::current_account(&status, &accounts);
-    let game = library::collect_games(steam, &accounts, cache)
-        .into_iter()
-        .find(|game| game.app_id == Some(app_id))
-        .ok_or("This game is no longer in the library. Refresh and try again.")?;
-    let target = library::choose_account(&game, &accounts, current).ok_or(
-        "Assign this game to a saved Steam account in Library settings, or sign in to Steam first.",
-    )?;
-    progress(1);
-
-    if current.is_none_or(|active| active.id != target.id) {
-        if !target.remembered {
-            return Err(format!(
-                "Sign in to {} in Steam and select Remember me, then try again.",
-                target.name
-            ));
-        }
-        if status.running {
-            if steam.game_running() {
-                return Err("Close the game already running in Steam before launching from another account.".into());
-            }
-            steam
-                .stop()
-                .map_err(|error| format!("Could not close Steam. {error}"))?;
-            if !wait_for(Duration::from_secs(18), || !steam.status().running) {
-                return Err(
-                    "Steam is still open. Close any running game or Steam prompt and try again."
-                        .into(),
-                );
-            }
-        }
-        let (before, login_backup) = set_next_account(steam, target)?;
-        progress(2);
-        if let Err(error) = steam.start(true) {
-            if !steam.status().running {
-                let restored = before.restore().and(vdf::atomic_write(
-                    &steam.login_file(),
-                    login_backup.as_bytes(),
-                ));
-                if let Err(restore_error) = restored {
-                    return Err(format!("Steam couldn’t start ({error}). Steam’s previous sign-in selection couldn’t be fully restored ({restore_error})."));
-                }
-            }
-            return Err(format!("Steam couldn’t start. {error}"));
-        }
-        let signed_in = wait_for(Duration::from_secs(45), || {
-            let status = steam.status();
-            if !status.running {
-                return false;
-            }
-            if let Some(id) = status.active_user {
-                return id == target.local_id;
-            }
-            #[cfg(target_os = "macos")]
-            if let Ok(saved) = library::saved_accounts(steam) {
-                return library::current_account(&status, &saved).is_some_and(|account| {
-                    account.id == target.id && account.timestamp > target.timestamp
-                });
-            }
-            false
-        });
-        if !signed_in {
-            return Err(format!("Steam hasn’t confirmed the sign-in for {}. Open Steam to complete any sign-in or Steam Guard prompt, then try again.", target.name));
-        }
-    }
-    progress(3);
-    steam
-        .open_game(app_id, game.installed)
-        .map_err(|error| format!("Steam couldn’t open {}. {error}", game.name))?;
-    Ok(LaunchResult {
-        account_id: Some(target.id.clone()),
-        installed: game.installed,
-    })
-}
-
-fn set_next_account(
-    steam: &Steam,
-    target: &library::SavedAccount,
-) -> Result<(platform::StartupPreference, String), String> {
-    let path = steam.login_file();
-    let source = fs::read_to_string(&path)
-        .map_err(|error| format!("Could not read Steam’s sign-in settings. {error}"))?;
-    let fields = vdf::parse(&source)?;
-    let users = vdf::object(&fields, &["users"]).ok_or("Steam has no saved accounts.")?;
-    let current_target =
-        vdf::object(users, &[&target.id]).ok_or("Steam no longer remembers this account.")?;
-    if vdf::text(current_target, "AccountName") != Some(target.username.as_str()) {
-        return Err("Steam’s saved account changed. Refresh the library and try again.".into());
-    }
-    let mut updated = source.clone();
-    for user in users
-        .iter()
-        .filter(|user| user.key.parse::<u64>().is_ok() && user.object().is_some())
-    {
-        let selected = user.key == target.id;
-        updated = vdf::set(
-            &updated,
-            &["users", &user.key, "MostRecent"],
-            if selected { "1" } else { "0" },
-        )?;
-        if selected {
-            updated = vdf::set(&updated, &["users", &user.key, "AllowAutoLogin"], "1")?;
-        }
-    }
-    let preference = steam
-        .prepare_autologin(&target.username)
-        .map_err(|error| format!("Could not access Steam’s startup settings. {error}"))?;
-    vdf::atomic_write(&path, updated.as_bytes())
-        .map_err(|error| format!("Could not save Steam’s sign-in settings. {error}"))?;
-    if let Err(error) = preference.apply() {
-        if let Err(restore) = vdf::atomic_write(&path, source.as_bytes()) {
-            return Err(format!("Could not set Steam’s startup account ({error}) or restore its sign-in selection ({restore})."));
-        }
-        return Err(format!("Could not set Steam’s startup account. {error}"));
-    }
-    Ok((preference, source))
-}
-
-fn wait_for(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if condition() {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        thread::sleep(Duration::from_millis(500));
-    }
-}
-
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
@@ -396,15 +255,24 @@ fn main() {
                 let _ = window.set_focus();
             }
         }))
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(State::default())
+        .manage(artwork::State::default())
+        .manage(steam_launch::State::default())
+        .manage(saves::State::default())
         .invoke_handler(tauri::generate_handler![
             library_snapshot,
             sync_library,
             import_games,
             open_steam,
             open_steam_page,
-            launch_game
+            launch_game,
+            saves::save_vault,
+            saves::set_save_vault,
+            saves::backup_save,
+            saves::choose_restore_target,
+            saves::restore_save
         ])
         .run(tauri::generate_context!())
         .expect("Could not start Game Relay");

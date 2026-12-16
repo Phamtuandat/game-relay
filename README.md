@@ -30,7 +30,19 @@ Epic’s launcher can still display a prompt when it needs your attention. [Epic
 3. To add uninstalled Steam games, open **Library settings** and sync each account with a [Steam Web API key](https://steamcommunity.com/dev/apikey). Steam returns the games the key can access. Use **Manual import** to assign missing titles with one `AppID, Game name` per line. The imported library is saved locally and closing the dialog clears the key. [Steam GetOwnedGames documentation](https://partner.steamgames.com/doc/webapi/IPlayerService#GetOwnedGames)
 4. Choose a game. For Steam games, Game Relay uses the current account when it has access. When another account is needed, it restarts Steam in the background and waits for the required account before sending the launch request. For uninstalled Steam games, Game Relay sends an installation request to Steam. [Steam client launch options](https://help.steampowered.com/en/faqs/view/0188-6BB7-D467-08E1)
 
-Game Relay retains Relay’s existing Steam library cache when you upgrade. Game artwork for Steam titles and the sample library loads from Steam’s content delivery network.
+Game Relay retains Relay’s existing Steam library cache when you upgrade.
+
+Steam games appear automatically from the default library and additional folders registered with Steam. Active downloads and updates show their progress on the game card. Game Relay caches Steam cover and hero artwork on the device.
+
+Before switching accounts, Game Relay requests a normal Steam shutdown and waits for the client and its helpers to exit. It then checks that Steam’s sign-in file and local cloud log have stopped changing. If Steam needs attention during sign-in, or if a game stays idle for about 18 seconds outside an update, Game Relay asks Steam to foreground its window. The shutdown check observes local Steam activity. Steam handles cloud synchronization. [Steam Cloud documentation](https://partner.steamgames.com/doc/features/cloud)
+
+## Back up game progress
+
+1. Close the game. Open **Save Vault** from the sidebar or use the archive button on a game card. Choose a save profile or name a new one. Use separate profiles for playthroughs you want to keep apart.
+2. Select **Back up folder** for a dedicated save directory or **Back up file** for a single save file. Choose the location the game actually uses. Each backup creates a separate version in Game Relay’s vault.
+3. Select **Restore** on a version and choose the destination used by the target installation or account. Restoring a folder replaces the whole selected folder. Game Relay keeps its previous contents as a **Before restore** backup.
+
+The vault works with local save files on macOS and Windows without a game client sign-in. Use **Backup location → Choose vault folder** to store backups in a shared folder or on an external drive. On another computer, choose that same parent folder to open its `Game Relay Saves` vault. Switching locations opens a different vault. Backups are manual, and a restore requires compatible save files. Progress held only on a game server, and saves tied to an account or incompatible edition, cannot be transferred through the vault.
 
 ## Windows smoke test
 
@@ -48,6 +60,8 @@ npm run tauri dev
 ```
 
 `npm run dev` opens the browser preview with sample games from all four clients. The desktop app also offers the preview when the library is empty.
+
+Linux source builds include a Steam adapter for native and Flatpak installations. The downloadable builds listed above target macOS and Windows.
 
 ```sh
 # macOS, Apple Silicon and Intel in one disk image for local testing

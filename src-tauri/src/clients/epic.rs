@@ -54,6 +54,11 @@ fn manifest_directories() -> Vec<PathBuf> {
         .collect()
 }
 
+#[cfg(target_os = "linux")]
+fn manifest_directories() -> Vec<PathBuf> {
+    Vec::new()
+}
+
 fn read_directory(path: &Path) -> Vec<InstalledGame> {
     let Ok(entries) = fs::read_dir(path) else {
         return Vec::new();

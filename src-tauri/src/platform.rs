@@ -1,31 +1,65 @@
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 use crate::vdf;
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 use std::fs;
 use std::{
-    env, io,
-    path::PathBuf,
+    borrow::Cow,
+    io,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
 };
-use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+use sysinfo::{Process, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind};
+
+#[cfg_attr(target_os = "linux", path = "platform/linux.rs")]
+#[cfg_attr(target_os = "macos", path = "platform/macos.rs")]
+#[cfg_attr(windows, path = "platform/windows.rs")]
+mod native;
+#[cfg(unix)]
+mod unix_registry;
 
 #[derive(Clone)]
 pub struct Steam {
     pub root: PathBuf,
-    executable: PathBuf,
-    #[cfg(target_os = "macos")]
-    bundle: PathBuf,
+    native: native::NativeSteam,
 }
 
 pub struct ClientStatus {
     pub running: bool,
-    #[cfg(target_os = "macos")]
+    pub helpers_running: bool,
     pub started: u64,
     pub active_user: Option<u32>,
 }
 
+enum ClientProcess {
+    Main,
+    Helper,
+}
+
+trait SteamPlatform: Sized {
+    fn detect() -> Option<(PathBuf, Self)>;
+    fn process(&self, root: &Path, process: &Process) -> Option<ClientProcess>;
+    fn active_user(&self, root: &Path, pids: &[u32]) -> Option<u32>;
+    fn stop(&self) -> io::Result<()>;
+    fn start(&self, background: bool) -> io::Result<()>;
+    fn foreground(&self) -> io::Result<()>;
+    fn open_game(&self, app_id: u32, installed: bool) -> io::Result<()>;
+    fn prepare_autologin(&self, root: &Path, username: &str) -> io::Result<StartupPreference>;
+
+    fn running_app(&self, _root: &Path) -> Option<u32> {
+        None
+    }
+
+    fn game_refresh(&self, refresh: ProcessRefreshKind) -> ProcessRefreshKind {
+        refresh
+    }
+
+    fn process_app_id(&self, _process: &Process) -> Option<u32> {
+        None
+    }
+}
+
 pub enum StartupPreference {
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     File {
         path: PathBuf,
         original: Option<String>,
@@ -40,59 +74,9 @@ pub enum StartupPreference {
 }
 
 impl Steam {
-    #[cfg(target_os = "macos")]
     pub fn detect() -> Option<Self> {
-        let home = dirs::home_dir()?;
-        let root = env::var_os("RELAY_STEAM_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join("Library/Application Support/Steam"));
-        let bundle = env::var_os("RELAY_STEAM_APP")
-            .map(PathBuf::from)
-            .or_else(|| {
-                [
-                    PathBuf::from("/Applications/Steam.app"),
-                    home.join("Applications/Steam.app"),
-                ]
-                .into_iter()
-                .find(|path| path.is_dir())
-            })?;
-        let executable = ["steam_osx", "steam", "Steam"]
-            .into_iter()
-            .map(|name| bundle.join("Contents/MacOS").join(name))
-            .find(|path| path.is_file())?;
-        Some(Self {
-            root,
-            executable,
-            bundle,
-        })
-    }
-
-    #[cfg(windows)]
-    pub fn detect() -> Option<Self> {
-        use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY};
-        let user = winreg::RegKey::predef(HKEY_CURRENT_USER)
-            .open_subkey(r"Software\Valve\Steam")
-            .ok();
-        let user_path = user
-            .and_then(|key| key.get_value::<String, _>("SteamPath").ok())
-            .map(PathBuf::from);
-        let machine_path = winreg::RegKey::predef(HKEY_LOCAL_MACHINE)
-            .open_subkey_with_flags(r"SOFTWARE\Valve\Steam", KEY_READ | KEY_WOW64_32KEY)
-            .ok()
-            .and_then(|key| key.get_value::<String, _>("InstallPath").ok())
-            .map(PathBuf::from);
-        let root = [
-            env::var_os("RELAY_STEAM_DIR").map(PathBuf::from),
-            user_path,
-            machine_path,
-            env::var_os("ProgramFiles(x86)").map(|dir| PathBuf::from(dir).join("Steam")),
-            env::var_os("ProgramFiles").map(|dir| PathBuf::from(dir).join("Steam")),
-        ]
-        .into_iter()
-        .flatten()
-        .find(|path| path.join("steam.exe").is_file())?;
-        let executable = root.join("steam.exe");
-        Some(Self { root, executable })
+        let (root, native) = native::NativeSteam::detect()?;
+        Some(Self { root, native })
     }
 
     pub fn login_file(&self) -> PathBuf {
@@ -100,224 +84,136 @@ impl Steam {
     }
 
     pub fn status(&self) -> ClientStatus {
-        let mut system = System::new();
-        system.refresh_processes_specifics(
-            ProcessesToUpdate::All,
-            true,
-            ProcessRefreshKind::nothing().with_exe(UpdateKind::Always),
-        );
-        let executable = self.executable.canonicalize().ok();
-        let processes: Vec<_> = system
+        let system = processes(ProcessRefreshKind::nothing().with_exe(UpdateKind::Always));
+        let mut pids = Vec::new();
+        let mut started = None::<u64>;
+        let mut helpers_running = false;
+        for process in system
             .processes()
             .values()
-            .filter(|process| {
-                let name = process.name().to_string_lossy();
-                if !["steam.exe", "steam_osx", "steam"]
-                    .iter()
-                    .any(|allowed| name.eq_ignore_ascii_case(allowed))
-                {
-                    return false;
+            .filter(|process| is_live(process))
+        {
+            match self.native.process(&self.root, process) {
+                Some(ClientProcess::Main) => {
+                    pids.push(process.pid().as_u32());
+                    let time = process.start_time();
+                    if time != 0 {
+                        started = Some(started.map_or(time, |previous| previous.min(time)));
+                    }
                 }
-                process
-                    .exe()
-                    .and_then(|path| path.canonicalize().ok())
-                    .is_some_and(|path| {
-                        if executable.as_ref() == Some(&path) {
-                            return true;
-                        }
-                        #[cfg(target_os = "macos")]
-                        if self
-                            .bundle
-                            .canonicalize()
-                            .is_ok_and(|bundle| path.starts_with(bundle.join("Contents/MacOS")))
-                        {
-                            return true;
-                        }
-                        false
-                    })
-            })
-            .collect();
-        #[cfg(target_os = "macos")]
-        let started = processes
-            .iter()
-            .map(|process| process.start_time())
-            .min()
-            .unwrap_or(0);
-        let pids: Vec<_> = processes
-            .iter()
-            .map(|process| process.pid().as_u32())
-            .collect();
+                Some(ClientProcess::Helper) => helpers_running = true,
+                None => {}
+            }
+        }
         let running = !pids.is_empty();
         let active_user = running
-            .then(|| self.active_user(&pids))
+            .then(|| self.native.active_user(&self.root, &pids))
             .flatten()
             .filter(|id| *id != 0);
         ClientStatus {
             running,
-            #[cfg(target_os = "macos")]
-            started,
+            helpers_running,
+            started: started.unwrap_or_default(),
             active_user,
         }
     }
 
-    #[cfg(windows)]
-    fn active_user(&self, pids: &[u32]) -> Option<u32> {
-        let process = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
-            .open_subkey(r"Software\Valve\Steam\ActiveProcess")
-            .ok()?;
-        let pid: u32 = process.get_value("pid").ok()?;
-        pids.contains(&pid)
-            .then(|| process.get_value::<u32, _>("ActiveUser").ok())
-            .flatten()
+    pub fn running_app(&self) -> Option<u32> {
+        self.native.running_app(&self.root)
     }
 
-    #[cfg(target_os = "macos")]
-    fn active_user(&self, pids: &[u32]) -> Option<u32> {
-        let registry = vdf::load(&self.root.join("registry.vdf")).ok()?;
-        let active = vdf::object(
-            &registry,
-            &[
-                "Registry",
-                "HKCU",
-                "Software",
-                "Valve",
-                "Steam",
-                "ActiveProcess",
-            ],
-        )?;
-        let pid = vdf::text(active, "pid")?.parse::<u32>().ok()?;
-        pids.contains(&pid)
-            .then(|| vdf::text(active, "ActiveUser")?.parse().ok())
-            .flatten()
+    pub fn game_started(&self, app_id: u32, install_dir: Option<&Path>) -> bool {
+        self.running_app() == Some(app_id) || self.game_processes(&[app_id], install_dir)
     }
 
-    pub fn game_running(&self) -> bool {
-        #[cfg(windows)]
-        {
-            let key = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
-                .open_subkey(r"Software\Valve\Steam");
-            return key
-                .and_then(|key| key.get_value::<u32, _>("RunningAppID"))
-                .is_ok_and(|id| id != 0);
+    pub fn game_processes<'a>(
+        &self,
+        app_ids: &[u32],
+        install_dirs: impl IntoIterator<Item = &'a Path>,
+    ) -> bool {
+        if app_ids.is_empty() {
+            return false;
         }
-        #[cfg(target_os = "macos")]
-        false
+        let directories: Vec<_> = install_dirs
+            .into_iter()
+            .filter_map(|path| dunce::canonicalize(path).ok())
+            .collect();
+        let refresh = self
+            .native
+            .game_refresh(ProcessRefreshKind::nothing().with_exe(UpdateKind::Always));
+        processes(refresh).processes().values().any(|process| {
+            is_live(process)
+                && (self
+                    .native
+                    .process_app_id(process)
+                    .is_some_and(|id| app_ids.contains(&id))
+                    || (!directories.is_empty()
+                        && process
+                            .exe()
+                            .and_then(|path| dunce::canonicalize(path).ok())
+                            .is_some_and(|path| {
+                                directories.iter().any(|dir| path.starts_with(dir))
+                            })))
+        })
     }
 
     pub fn stop(&self) -> io::Result<()> {
-        submit(Command::new(&self.executable).arg("-shutdown"))
+        self.native.stop()
     }
 
-    #[cfg(target_os = "macos")]
     pub fn start(&self, background: bool) -> io::Result<()> {
-        let mut open = Command::new("/usr/bin/open");
-        if background {
-            open.args(["-g", "-j"]);
-        }
-        open.arg("-a").arg(&self.bundle);
-        if background {
-            open.args(["--args", "-silent"]);
-        }
-        dispatched(&mut open)
+        self.native.start(background)
     }
 
-    #[cfg(windows)]
-    pub fn start(&self, background: bool) -> io::Result<()> {
-        let mut command = Command::new(&self.executable);
-        if background {
-            command.arg("-silent");
-        }
-        submit(&mut command)
+    pub fn foreground(&self) -> io::Result<()> {
+        self.native.foreground()
     }
 
-    #[cfg(target_os = "macos")]
     pub fn open_game(&self, app_id: u32, installed: bool) -> io::Result<()> {
-        let action = if installed { "rungameid" } else { "install" };
-        dispatched(
-            Command::new("/usr/bin/open")
-                .args(["-g", "-a"])
-                .arg(&self.bundle)
-                .arg(format!("steam://{action}/{app_id}")),
-        )
+        self.native.open_game(app_id, installed)
     }
 
-    #[cfg(windows)]
-    pub fn open_game(&self, app_id: u32, installed: bool) -> io::Result<()> {
-        let mut command = Command::new(&self.executable);
-        if installed {
-            command
-                .args(["-silent", "-applaunch"])
-                .arg(app_id.to_string());
-        } else {
-            command.arg(format!("steam://install/{app_id}"));
-        }
-        submit(&mut command)
-    }
-
-    #[cfg(target_os = "macos")]
     pub fn prepare_autologin(&self, username: &str) -> io::Result<StartupPreference> {
-        let path = self.root.join("registry.vdf");
-        let original = match fs::read_to_string(&path) {
-            Ok(text) => Some(text),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error),
-        };
-        let previous = original.as_deref().unwrap_or_default();
-        let updated = vdf::set(
-            previous,
-            &[
-                "Registry",
-                "HKCU",
-                "Software",
-                "Valve",
-                "Steam",
-                "AutoLoginUser",
-            ],
-            username,
-        )
-        .and_then(|text| {
-            vdf::set(
-                &text,
-                &[
-                    "Registry",
-                    "HKCU",
-                    "Software",
-                    "Valve",
-                    "Steam",
-                    "RememberPassword",
-                ],
-                "1",
-            )
-        })
-        .map_err(io::Error::other)?;
-        Ok(StartupPreference::File {
-            path,
-            original,
-            updated,
-        })
+        self.native.prepare_autologin(&self.root, username)
     }
+}
 
-    #[cfg(windows)]
-    pub fn prepare_autologin(&self, username: &str) -> io::Result<StartupPreference> {
-        let (key, _) = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
-            .create_subkey(r"Software\Valve\Steam")?;
-        let original = match key.get_raw_value("AutoLoginUser") {
-            Ok(value) => Some(value),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error),
-        };
-        Ok(StartupPreference::Registry {
-            key,
-            original,
-            username: username.to_owned(),
-        })
-    }
+fn processes(refresh: ProcessRefreshKind) -> System {
+    let mut system = System::new();
+    system.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh);
+    system
+}
+
+fn is_live(process: &Process) -> bool {
+    !matches!(
+        process.status(),
+        ProcessStatus::Zombie | ProcessStatus::Dead
+    )
+}
+
+fn process_name(process: &Process) -> Cow<'_, str> {
+    process.name().to_string_lossy()
+}
+
+fn belongs_to(process: &Process, directory: &Path) -> bool {
+    // A recognized Steam process with an inaccessible executable still blocks a silent switch.
+    process.exe().is_none_or(|path| {
+        dunce::canonicalize(path)
+            .unwrap_or_else(|_| path.to_owned())
+            .starts_with(directory)
+    })
+}
+
+#[cfg(unix)]
+fn game_uri(app_id: u32, installed: bool) -> String {
+    let action = if installed { "rungameid" } else { "install" };
+    format!("steam://{action}/{app_id}")
 }
 
 impl StartupPreference {
     pub fn apply(&self) -> io::Result<()> {
         match self {
-            #[cfg(target_os = "macos")]
+            #[cfg(unix)]
             Self::File { path, updated, .. } => vdf::atomic_write(path, updated.as_bytes()),
             #[cfg(windows)]
             Self::Registry { key, username, .. } => key.set_value("AutoLoginUser", username),
@@ -326,13 +222,13 @@ impl StartupPreference {
 
     pub fn restore(&self) -> io::Result<()> {
         match self {
-            #[cfg(target_os = "macos")]
+            #[cfg(unix)]
             Self::File {
                 path,
                 original: Some(content),
                 ..
             } => vdf::atomic_write(path, content.as_bytes()),
-            #[cfg(target_os = "macos")]
+            #[cfg(unix)]
             Self::File {
                 path,
                 original: None,
@@ -369,16 +265,4 @@ pub(crate) fn submit(command: &mut Command) -> io::Result<()> {
         let _ = child.wait();
     });
     Ok(())
-}
-
-#[cfg(target_os = "macos")]
-fn dispatched(command: &mut Command) -> io::Result<()> {
-    let output = command.output()?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(io::Error::other(
-            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        ))
-    }
 }

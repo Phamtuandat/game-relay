@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs, io,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 pub const STEAM_ID_BASE: u64 = 76_561_197_960_265_728;
@@ -64,6 +64,8 @@ pub struct Game {
     pub app_id: Option<u32>,
     pub name: String,
     pub installed: bool,
+    pub download: Option<Download>,
+    pub artwork: Option<crate::artwork::Artwork>,
     pub accounts: Vec<GameAccount>,
     pub last_played: u64,
 }
@@ -160,9 +162,9 @@ pub fn current_account<'a>(
     if let Some(id) = status.active_user {
         return accounts.iter().find(|account| account.local_id == id);
     }
-    // Steam on macOS can publish sign-in time without publishing ActiveUser.
+    // Steam on Unix can publish sign-in time without publishing ActiveUser.
     // In that case only a sign-in since the current client started counts.
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     if status.started != 0 {
         return accounts
             .first()
@@ -171,9 +173,14 @@ pub fn current_account<'a>(
     None
 }
 
-pub fn snapshot(steam: &Steam, cache: &Cache) -> Result<Snapshot, String> {
-    let saved = saved_accounts(steam)
-        .map_err(|error| format!("Could not read Steam’s saved accounts. {error}"))?;
+pub fn snapshot(steam: &Steam, cache: &Cache) -> Snapshot {
+    let (saved, notice) = match saved_accounts(steam) {
+        Ok(saved) => (saved, None),
+        Err(error) => (
+            Vec::new(),
+            Some(format!("Could not read Steam’s saved accounts. {error}")),
+        ),
+    };
     let status = steam.status();
     let current = current_account(&status, &saved);
     let games = collect_games(steam, &saved, cache);
@@ -186,61 +193,33 @@ pub fn snapshot(steam: &Steam, cache: &Cache) -> Result<Snapshot, String> {
             synced: cache.synced.contains_key(&account.id),
         })
         .collect();
-    Ok(Snapshot {
+    Snapshot {
         steam_found: true,
         steam_running: status.running,
         current_account_id: current.map(|account| account.id.clone()),
         accounts,
         games,
+        notice,
         ..Snapshot::default()
-    })
+    }
 }
 
 pub fn collect_games(steam: &Steam, accounts: &[SavedAccount], cache: &Cache) -> Vec<Game> {
     let mut games = BTreeMap::new();
-    for folder in library_folders(&steam.root) {
-        let Ok(files) = fs::read_dir(folder) else {
-            continue;
-        };
-        for file in files.flatten() {
-            let filename = file.file_name();
-            let Some(id) = filename
-                .to_str()
-                .and_then(|name| {
-                    name.strip_prefix("appmanifest_")?
-                        .strip_suffix(".acf")?
-                        .parse::<u32>()
-                        .ok()
-                })
-                .filter(|id| *id > 0)
-            else {
-                continue;
-            };
-            let Ok(manifest) = vdf::load(&file.path()) else {
-                continue;
-            };
-            let Some(app) = vdf::object(&manifest, &["AppState"]) else {
-                continue;
-            };
-            if matches!(vdf::text(app, "appid"), Some(value) if value.parse::<u32>() != Ok(id)) {
-                continue;
-            }
-            let game = entry(&mut games, id);
-            if let Some(name) = vdf::text(app, "name").filter(|name| !name.is_empty()) {
-                game.name = name.to_owned();
-            }
-            game.installed |= vdf::text(app, "StateFlags")
-                .and_then(|value| value.parse::<u32>().ok())
-                .is_some_and(|flags| flags & 4 != 0);
-            if let Some(account) = accounts
-                .iter()
-                .find(|account| Some(account.id.as_str()) == vdf::text(app, "LastOwner"))
-            {
-                let last = vdf::text(app, "LastPlayed")
-                    .and_then(|value| value.parse().ok())
-                    .unwrap_or_default();
-                game.associate(&account.id, false, last);
-            }
+    for manifest in manifests(&steam.root) {
+        let game = entry(&mut games, manifest.app_id);
+        game.installed |= manifest.installed();
+        if let Some(download) = manifest.download() {
+            game.download = Some(download);
+        }
+        if let Some(name) = manifest.name {
+            game.name = name;
+        }
+        if let Some(account) = accounts
+            .iter()
+            .find(|account| Some(account.id.as_str()) == manifest.last_owner.as_deref())
+        {
+            game.associate(&account.id, false, manifest.last_played);
         }
     }
     for account in accounts {
@@ -308,6 +287,137 @@ fn entry(games: &mut BTreeMap<u32, Game>, id: u32) -> &mut Game {
         name: format!("Steam App {id}"),
         ..Game::default()
     })
+}
+
+// StateFlags is a bitmask: 4 means fully installed, including when combined with update bits.
+const FULLY_INSTALLED: u32 = 4;
+const APP_RUNNING: u32 = 8192;
+const UPDATE_PAUSED: u32 = 512;
+const UPDATE_WORK: u32 = 256
+    | UPDATE_PAUSED
+    | 1024
+    | 65536
+    | 131072
+    | 262144
+    | 524288
+    | 1048576
+    | 2097152
+    | 4194304
+    | 8388608;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Download {
+    pub bytes_downloaded: u64,
+    pub bytes_to_download: u64,
+    pub percent: Option<u8>,
+    pub paused: bool,
+}
+
+pub struct AppManifest {
+    pub app_id: u32,
+    pub state: u32,
+    bytes_downloaded: u64,
+    bytes_to_download: u64,
+    pub path: PathBuf,
+    pub install_dir: Option<PathBuf>,
+    name: Option<String>,
+    last_owner: Option<String>,
+    last_played: u64,
+}
+
+impl AppManifest {
+    fn parse(fields: &vdf::Fields, path: &Path, expected_id: u32) -> io::Result<Self> {
+        let app = vdf::object(fields, &["AppState"])
+            .ok_or_else(|| io::Error::other("Expected an AppState section"))?;
+        let app_id = vdf::text(app, "appid")
+            .and_then(|value| value.parse().ok())
+            .filter(|&id| id > 0 && id == expected_id)
+            .ok_or_else(|| io::Error::other("App ID does not match the manifest filename"))?;
+        let read_number = |key| vdf::text(app, key).and_then(|value| value.parse::<u64>().ok());
+        let state = read_number("StateFlags")
+            .and_then(|flags| u32::try_from(flags).ok())
+            .unwrap_or_default();
+        let install_dir = vdf::text(app, "installdir").and_then(|dir| {
+            let mut components = Path::new(dir).components();
+            match (components.next(), components.next()) {
+                (Some(Component::Normal(name)), None) => {
+                    Some(path.parent()?.join("common").join(name))
+                }
+                _ => None,
+            }
+        });
+        Ok(Self {
+            app_id,
+            state,
+            bytes_downloaded: read_number("BytesDownloaded").unwrap_or_default(),
+            bytes_to_download: read_number("BytesToDownload").unwrap_or_default(),
+            path: path.to_owned(),
+            install_dir,
+            name: vdf::text(app, "name")
+                .filter(|name| !name.trim().is_empty())
+                .map(str::to_owned),
+            last_owner: vdf::text(app, "LastOwner").map(str::to_owned),
+            last_played: read_number("LastPlayed").unwrap_or_default(),
+        })
+    }
+
+    pub fn read(path: &Path, id: u32) -> io::Result<Self> {
+        Self::parse(&vdf::load(path)?, path, id)
+    }
+
+    pub fn installed(&self) -> bool {
+        self.state & FULLY_INSTALLED != 0
+    }
+
+    pub fn download(&self) -> Option<Download> {
+        let downloaded = self.bytes_downloaded;
+        let total = self.bytes_to_download;
+        (self.state & UPDATE_WORK != 0).then(|| Download {
+            bytes_downloaded: downloaded,
+            bytes_to_download: total,
+            percent: (total > 0)
+                .then(|| (u128::from(downloaded.min(total)) * 100 / u128::from(total)) as u8),
+            paused: self.state & UPDATE_PAUSED != 0,
+        })
+    }
+
+    pub fn running(&self) -> bool {
+        self.state & APP_RUNNING != 0
+    }
+}
+
+pub fn manifests(root: &Path) -> impl Iterator<Item = AppManifest> {
+    library_folders(root)
+        .into_iter()
+        .filter_map(|folder| fs::read_dir(folder).ok())
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.ok()?.path();
+            let id = path
+                .file_name()?
+                .to_str()?
+                .strip_prefix("appmanifest_")?
+                .strip_suffix(".acf")?
+                .parse::<u32>()
+                .ok()?;
+            AppManifest::read(&path, id).ok()
+        })
+}
+
+pub fn manifest(root: &Path, id: u32) -> Option<AppManifest> {
+    library_folders(root)
+        .into_iter()
+        .filter_map(|folder| {
+            AppManifest::read(&folder.join(format!("appmanifest_{id}.acf")), id).ok()
+        })
+        .max_by_key(|manifest| {
+            (
+                manifest.running(),
+                manifest.download().is_some(),
+                manifest.installed(),
+            )
+        })
 }
 
 fn library_folders(root: &Path) -> BTreeSet<PathBuf> {
@@ -464,6 +574,114 @@ pub async fn fetch_owned(key: &str, id: &str) -> Result<Vec<ImportedGame>, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn manifest_text(id: u32, flags: u32, downloaded: u64, total: u64) -> String {
+        format!(
+            r#""AppState" {{ "appid" "{id}" "name" "Example Game" "StateFlags" "{flags}"
+                "BytesDownloaded" "{downloaded}" "BytesToDownload" "{total}"
+                "installdir" "Example Game" "LastOwner" "76561197960265729" "LastPlayed" "42" }}"#
+        )
+    }
+
+    #[test]
+    fn parses_app_states_and_download_bytes() {
+        let path = Path::new("steamapps/appmanifest_42.acf");
+        let parse = |flags, downloaded, total| {
+            let fields = vdf::parse(&manifest_text(42, flags, downloaded, total)).unwrap();
+            AppManifest::parse(&fields, path, 42).unwrap()
+        };
+        let installed = parse(4, 128, 128);
+        assert!(installed.installed());
+        assert_eq!(installed.bytes_downloaded, 128);
+        assert_eq!(installed.bytes_to_download, 128);
+        assert_eq!(installed.download(), None);
+        assert_eq!(installed.name.as_deref(), Some("Example Game"));
+        assert_eq!(installed.last_owner.as_deref(), Some("76561197960265729"));
+        assert_eq!(installed.last_played, 42);
+        assert_eq!(
+            installed.install_dir,
+            Some(Path::new("steamapps").join("common").join("Example Game"))
+        );
+
+        let downloading = parse(4 | 1048576, 512, 1024);
+        assert!(downloading.installed());
+        assert_eq!(downloading.download().unwrap().percent, Some(50));
+        assert_eq!(parse(1048576, 0, 0).download().unwrap().percent, None);
+        assert_eq!(
+            parse(1048576, u64::MAX, u64::MAX - 1)
+                .download()
+                .unwrap()
+                .percent,
+            Some(100)
+        );
+        assert!(
+            parse(4 | UPDATE_PAUSED, 512, 1024)
+                .download()
+                .unwrap()
+                .paused
+        );
+        assert!(parse(4 | APP_RUNNING, 0, 0).running());
+        assert_eq!(parse(4 | 2, 256, 512).download(), None);
+    }
+
+    #[test]
+    fn scans_default_and_secondary_libraries_and_skips_bad_manifests() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("Steam");
+        let modern = temp.path().join("Modern Library");
+        let legacy = temp.path().join("Legacy Library");
+        for path in [&root, &modern, &legacy] {
+            fs::create_dir_all(path.join("steamapps")).unwrap();
+        }
+        fs::create_dir(root.join("config")).unwrap();
+        let mut current = String::from(r#""libraryfolders" { "0" { "path" "relative" } }"#);
+        current = vdf::set(
+            &current,
+            &["libraryfolders", "1", "path"],
+            &modern.to_string_lossy(),
+        )
+        .unwrap();
+        fs::write(root.join("steamapps/libraryfolders.vdf"), current).unwrap();
+        let old = vdf::set("", &["LibraryFolders", "2"], &legacy.to_string_lossy()).unwrap();
+        fs::write(root.join("config/libraryfolders.vdf"), old).unwrap();
+
+        fs::write(
+            root.join("steamapps/appmanifest_1.acf"),
+            manifest_text(1, 4, 0, 0),
+        )
+        .unwrap();
+        fs::write(
+            modern.join("steamapps/appmanifest_2.acf"),
+            manifest_text(2, 1048576, 10, 40),
+        )
+        .unwrap();
+        fs::write(
+            legacy.join("steamapps/appmanifest_3.acf"),
+            manifest_text(3, 4, 0, 0),
+        )
+        .unwrap();
+        fs::write(
+            legacy.join("steamapps/appmanifest_4.acf"),
+            manifest_text(440, 4, 0, 0),
+        )
+        .unwrap();
+        fs::write(
+            root.join("steamapps/appmanifest_5.acf"),
+            r#""AppState" { "appid""#,
+        )
+        .unwrap();
+        assert_eq!(
+            manifests(&root)
+                .map(|app| app.app_id)
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([1, 2, 3])
+        );
+        assert_eq!(
+            manifest(&root, 2).unwrap().download().unwrap().percent,
+            Some(25)
+        );
+        assert!(manifest(&root, 4).is_none());
+    }
 
     fn account(id: &str) -> SavedAccount {
         SavedAccount {

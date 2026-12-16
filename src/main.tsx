@@ -1,8 +1,9 @@
-import { StrictMode, type CSSProperties, type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
+import { StrictMode, type CSSProperties, useCallback, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
+import { convertFileSrc } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import {
-  ArrowUpRight, Check, ChevronDown, CircleAlert, CloudDownload, Download, ExternalLink,
+  Archive, ArrowUpRight, Check, ChevronDown, CircleAlert, CloudDownload, Download, ExternalLink,
   Gamepad2, HardDrive, LayoutGrid, LibraryBig, List, LoaderCircle, Menu, Play, Plus, RefreshCw, Search,
   Settings, X,
 } from 'lucide-react';
@@ -10,9 +11,12 @@ import '@fontsource-variable/manrope';
 import '@fontsource/space-mono/400.css';
 import {
   artworkBase, clients, demoSnapshot, desktop, emptySnapshot, errorText, libraryApi,
-  type Account, type Client, type Game, type Snapshot,
+  type Account, type Client, type Download as SteamDownload, type Game, type Snapshot,
+  type SteamArtwork, type SteamGameStatus,
 } from './model';
 import brandIcon from '../src-tauri/icons/128x128.png';
+import { Modal } from './Modal';
+import { SaveVault } from './SaveVault';
 import './styles.css';
 
 type Scope = 'all' | 'installed';
@@ -34,31 +38,34 @@ function ClientMark({ client }: { client: Client }) {
 function Art({ game, hero = false }: { game: Game; hero?: boolean }) {
   const art = hero ? 'library_hero.jpg' : 'library_600x900.jpg';
   const artworkId = game.artworkAppId ?? game.appId;
-  const urls = artworkId ? [`${artworkBase}/${artworkId}/${art}`, `${artworkBase}/${artworkId}/header.jpg`] : [];
-  const [source, setSource] = useState(0);
+  const cached = hero ? game.artwork?.hero : game.artwork?.capsule;
+  const urls = [cached && convertFileSrc(cached),
+    artworkId && `${artworkBase}/${artworkId}/${art}`,
+    artworkId && `${artworkBase}/${artworkId}/header.jpg`];
+  const [failed, setFailed] = useState<string[]>([]);
+  const source = urls.find(url => typeof url === 'string' && !failed.includes(url));
   const hue = artworkId ? (artworkId * 29) % 360 : undefined;
   return (
     <div className={`art client-${game.client} ${hero ? 'art-hero' : ''}`} style={{ '--art-hue': hue } as CSSProperties} aria-hidden="true">
-      {source < urls.length
-        ? <img src={urls[source]} alt="" loading={hero ? 'eager' : 'lazy'} draggable={false} onError={() => setSource(index => index + 1)} />
+      {source
+        ? <img key={source} src={source} alt="" loading={hero ? 'eager' : 'lazy'} draggable={false} onError={() => setFailed(previous => [...previous, source])} />
         : <div className="art-placeholder"><Gamepad2 size={hero ? 65 : 42} strokeWidth={1.35} /><span>{clients[game.client].name}</span></div>}
     </div>
   );
 }
 
-function Modal({ children, className = '', label, dismiss }: {
-  children: ReactNode; className?: string; label: string; dismiss?: () => void;
-}) {
-  const ref = useRef<HTMLDialogElement>(null);
-  useEffect(() => {
-    const dialog = ref.current;
-    dialog?.showModal();
-    return () => dialog?.close();
-  }, []);
-  return <dialog ref={ref} className={`modal ${className}`} aria-label={label} onCancel={event => {
-    event.preventDefault();
-    dismiss?.();
-  }}>{children}</dialog>;
+function downloadText(download: SteamDownload) {
+  if (download.paused) return download.percent === null ? 'Download paused' : `Download paused · ${download.percent}%`;
+  if (download.percent === null) return 'Preparing update';
+  if (download.percent >= 100) return 'Finishing update';
+  return `Downloading ${download.percent}%`;
+}
+
+function DownloadProgress({ download }: { download: SteamDownload }) {
+  return <span className="game-download">
+    <span>{downloadText(download)}</span>
+    <progress aria-label="Steam download progress" max={100} value={download.percent ?? undefined} />
+  </span>;
 }
 
 function LibrarySettings({ data, demo, close, refresh, exitDemo }: {
@@ -176,6 +183,7 @@ function App() {
   const [refreshing, setRefreshing] = useState(false);
   const [ready, setReady] = useState(!desktop);
   const [settings, setSettings] = useState(false);
+  const [saveVault, setSaveVault] = useState<{ gameName?: string }>();
   const [mobileNav, setMobileNav] = useState(false);
   const [loading, setLoading] = useState<Game>();
   const [progress, setProgress] = useState(1);
@@ -183,15 +191,28 @@ function App() {
   const search = useRef<HTMLInputElement>(null);
   const launchBusy = useRef<string | null>(null);
   const readVersion = useRef(0);
+  const eventVersion = useRef(0);
+  const gameStatus = useRef(new Map<number, { version: number; status: SteamGameStatus }>());
+  const gameArtwork = useRef(new Map<number, SteamArtwork>());
 
   const refresh = useCallback(async (visible = false) => {
     if (demo) return;
     const version = ++readVersion.current;
+    const eventsAtStart = eventVersion.current;
     if (visible) setRefreshing(true);
     try {
       const latest = await libraryApi.snapshot();
       if (version !== readVersion.current) return;
-      setData(latest);
+      setData({ ...latest, games: latest.games.map(game => {
+        if (game.appId === null) return game;
+        const update = gameStatus.current.get(game.appId);
+        const art = gameArtwork.current.get(game.appId);
+        return {
+          ...game,
+          ...(update && update.version > eventsAtStart && update.status),
+          artwork: art ?? game.artwork,
+        };
+      }) });
       setSelected(id => latest.accounts.some(account => account.id === id) ? id : undefined);
       setClient(current => current && latest.clients.includes(current) ? current : undefined);
     } catch (error) {
@@ -210,23 +231,40 @@ function App() {
 
   useEffect(() => {
     if (!desktop || demo) return;
-    const stop = listen<{ gameId: string; stage: number }>('launch-progress', event => {
-      if (launchBusy.current === event.payload.gameId) setProgress(event.payload.stage);
-    });
-    return () => { void stop.then(unlisten => unlisten()).catch(() => {}); };
+    const listeners = [
+      listen<{ gameId: string; stage: number }>('launch-progress', ({ payload }) => {
+        if (launchBusy.current === payload.gameId) setProgress(payload.stage);
+      }),
+      listen<SteamGameStatus>('steam-game-status', ({ payload }) => {
+        gameStatus.current.set(payload.appId, { version: ++eventVersion.current, status: payload });
+        setData(current => ({ ...current, games: current.games.map(game => game.appId === payload.appId ? { ...game, ...payload } : game) }));
+      }),
+      listen<{ appId: number; artwork: SteamArtwork }>('steam-artwork-ready', ({ payload }) => {
+        gameArtwork.current.set(payload.appId, payload.artwork);
+        setData(current => ({ ...current, games: current.games.map(game => game.appId === payload.appId ? { ...game, artwork: payload.artwork } : game) }));
+      }),
+      listen<{ appId: number; openedSteam: boolean }>('steam-session-prompt', ({ payload }) => {
+        setToast({
+          kind: 'error',
+          text: payload.openedSteam ? 'Steam was opened so you can check for a sign-in or launch prompt.' : 'Open Steam to check for a sign-in or launch prompt.',
+          steamAction: !payload.openedSteam,
+        });
+      }),
+    ];
+    return () => { for (const stop of listeners) void stop.then(unlisten => unlisten()).catch(() => {}); };
   }, [demo]);
 
   useEffect(() => {
     function keyboard(event: KeyboardEvent) {
       const typing = event.target instanceof HTMLElement && /^(INPUT|TEXTAREA|SELECT)$/.test(event.target.tagName);
-      if (!settings && !launchBusy.current && (((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') || (!typing && event.key === '/'))) {
+      if (!settings && !saveVault && !launchBusy.current && (((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') || (!typing && event.key === '/'))) {
         event.preventDefault();
         search.current?.focus();
       }
     }
     window.addEventListener('keydown', keyboard);
     return () => window.removeEventListener('keydown', keyboard);
-  }, [settings]);
+  }, [settings, saveVault]);
 
   useEffect(() => {
     if (!toast || toast.kind === 'error') return;
@@ -327,6 +365,9 @@ function App() {
         <button className={`nav-item${scope === 'installed' ? ' selected' : ''}`} aria-pressed={scope === 'installed'} onClick={() => navigate('installed')} title="Installed">
           <HardDrive size={17} /><span className="nav-label">Installed</span><small>{number.format(installedCount)}</small>
         </button>
+        <button className="nav-item" onClick={() => { setSaveVault({}); setMobileNav(false); }} title="Save Vault">
+          <Archive size={17} /><span className="nav-label">Save Vault</span>
+        </button>
         <div className="account-navigation client-navigation">
           <p className="nav-heading">CLIENTS</p>
           {data.clients.map(source => <button className={`nav-item${client === source ? ' selected' : ''}`} key={source}
@@ -404,18 +445,24 @@ function App() {
               const owners = ownerAccounts(game);
               const primary = owners[0];
               const action = game.installed ? 'Play' : 'Install';
-              return <button className="game-card" key={game.id} onClick={() => void launch(game)} aria-label={`${action} ${game.name}`}>
-                <div className="game-art">
-                  <Art game={game} />
-                  <span className="card-status" title={game.installed ? 'Installed' : 'Not installed'}>{game.installed ? <Check size={13} strokeWidth={2.8} /> : <Download size={13} strokeWidth={2.4} />}</span>
-                  <span className="game-action">{game.installed ? <Play size={19} fill="currentColor" /> : <Download size={19} />}</span>
-                </div>
-                <div className="game-details" title={game.name}>
-                  <h3>{game.name}</h3>
-                  <span className="game-owner">{primary ? <><Avatar account={primary} index={data.accounts.findIndex(profile => profile.id === primary.id)} small /><span title={`${clients[game.client].name} · ${primary.name}`}>{primary.name}</span>{owners.length > 1 && <span className="more-owners" title={owners.slice(1).map(owner => owner.name).join(', ')}>+{owners.length - 1}</span>}</> : <><ClientMark client={game.client} /><span>{clients[game.client].name}</span></>}</span>
-                </div>
-                {layout === 'list' && <span className="row-action">{game.installed ? <Play size={15} /> : <Download size={15} />}{action}</span>}
-              </button>;
+              return <div className="game-entry" key={game.id}>
+                <button className="game-card" onClick={() => void launch(game)} aria-label={`${action} ${game.name}${game.download ? `, ${downloadText(game.download)}` : ''}`}>
+                  <div className="game-art">
+                    <Art game={game} />
+                    <span className="card-status" title={game.installed ? 'Installed' : 'Not installed'}>{game.installed ? <Check size={13} strokeWidth={2.8} /> : <Download size={13} strokeWidth={2.4} />}</span>
+                    <span className="game-action">{game.installed ? <Play size={19} fill="currentColor" /> : <Download size={19} />}</span>
+                  </div>
+                  <div className="game-details" title={game.name}>
+                    <h3>{game.name}</h3>
+                    <span className="game-owner">{primary ? <><Avatar account={primary} index={data.accounts.findIndex(profile => profile.id === primary.id)} small /><span title={`${clients[game.client].name} · ${primary.name}`}>{primary.name}</span>{owners.length > 1 && <span className="more-owners" title={owners.slice(1).map(owner => owner.name).join(', ')}>+{owners.length - 1}</span>}</> : <><ClientMark client={game.client} /><span>{clients[game.client].name}</span></>}</span>
+                    {game.download && <DownloadProgress download={game.download} />}
+                  </div>
+                  {layout === 'list' && <span className="row-action">{game.installed ? <Play size={15} /> : <Download size={15} />}{action}</span>}
+                </button>
+                <button className="icon-button game-saves" title="Manage saves" aria-label={`Manage saves for ${game.name}`} onClick={() => setSaveVault({ gameName: game.name })}>
+                  <Archive size={15} />
+                </button>
+              </div>;
             })}
           </div> : <div className="empty-panel filtered">
             <div className="empty-icon">{matchesQuery ? <Search size={27} /> : <LibraryBig size={27} />}</div>
@@ -427,6 +474,7 @@ function App() {
       </div>
     </main>
     {settings && <LibrarySettings data={data} demo={demo} close={() => setSettings(false)} refresh={() => refresh(true)} exitDemo={() => toggleDemo(false)} />}
+    {saveVault && <SaveVault gameName={saveVault.gameName} demo={demo} close={() => setSaveVault(undefined)} />}
     {loading && <Modal label={`Loading ${loading.name}`} className="launch-modal">
       <Art key={loading.id} game={loading} hero />
       <div className="launch-shade" />

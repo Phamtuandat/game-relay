@@ -220,6 +220,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parses_library_paths_comments_and_literal_backslashes() {
+        let source = r#"
+            // Steam writes both old-style string paths and nested library entries.
+            "LibraryFolders" {
+                "0" "D:\\Games\\Steam"
+                "1" { "Path" "/mnt/Steam Library" "apps" { "42" "100" } }
+                "2" "E:\Library" [WIN32]
+            }"#;
+        let fields = parse(source).unwrap();
+        let libraries = object(&fields, &["libraryfolders"]).unwrap();
+        assert_eq!(text(libraries, "0"), Some(r"D:\Games\Steam"));
+        assert_eq!(text(libraries, "2"), Some(r"E:\Library"));
+        let library = object(libraries, &["1"]).unwrap();
+        assert_eq!(text(library, "path"), Some("/mnt/Steam Library"));
+        assert_eq!(text(object(library, &["apps"]).unwrap(), "42"), Some("100"));
+        assert!(parse(r#""AppState" { "name" "truncated"#).is_err());
+    }
+
+    #[test]
     fn updates_only_the_selected_account_value() {
         let original = "\u{feff}// existing comment\r\n\"Users\" {\"123\" {\"PersonaName\" \"Lá \\\"A\\\"\"\r\n\"MostRecent\" \"0\" // keep\r\n} \"456\" {\"MostRecent\" \"0\"}}";
         let edited = set(original, &["users", "123", "MostRecent"], "1").unwrap();

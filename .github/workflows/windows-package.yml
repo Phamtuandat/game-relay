@@ -1,0 +1,43 @@
+name: Windows package
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: npm
+      - name: Set up Rust
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add x86_64-pc-windows-msvc
+      - run: npm ci
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - name: Build the Windows x64 installer
+        run: npm run tauri build -- --ci --target x86_64-pc-windows-msvc --bundles nsis
+      - name: Collect the installer
+        shell: pwsh
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $installers = @(Get-ChildItem 'src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis' -File -Filter '*-setup.exe')
+          if ($installers.Count -ne 1) { throw 'Expected one NSIS setup executable.' }
+          $path = Join-Path $env:RUNNER_TEMP "GameRelay_${version}_Windows_x64-setup.exe"
+          Copy-Item $installers[0].FullName $path
+          Get-FileHash -Algorithm SHA256 $path
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: game-relay-windows-x64
+          path: ${{ runner.temp }}/GameRelay_*_Windows_x64-setup.exe
+          if-no-files-found: error

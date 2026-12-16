@@ -22,11 +22,31 @@ interface GameAccount {
   lastPlayed: number;
 }
 
+export interface Download {
+  bytesDownloaded: number;
+  bytesToDownload: number;
+  percent: number | null;
+  paused: boolean;
+}
+
+export interface SteamArtwork {
+  capsule: string | null;
+  hero: string | null;
+}
+
+export interface SteamGameStatus {
+  appId: number;
+  installed: boolean;
+  download: Download | null;
+}
+
 export interface Game {
   id: string;
   client: Client;
   appId: number | null;
   artworkAppId?: number;
+  artwork?: SteamArtwork | null;
+  download?: Download | null;
   name: string;
   installed: boolean;
   accounts: GameAccount[];

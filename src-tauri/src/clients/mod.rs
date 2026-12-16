@@ -1,4 +1,5 @@
 mod epic;
+#[cfg(any(target_os = "macos", windows))]
 mod gog;
 #[cfg(windows)]
 mod xbox;
@@ -28,7 +29,10 @@ impl Client {
 }
 
 pub fn supported() -> Vec<Client> {
-    let mut clients = vec![Client::Steam, Client::Epic, Client::Gog];
+    let mut clients = vec![Client::Steam, Client::Epic];
+    if cfg!(any(target_os = "macos", windows)) {
+        clients.push(Client::Gog);
+    }
     if cfg!(windows) {
         clients.insert(1, Client::Xbox);
     }
@@ -56,6 +60,7 @@ impl InstalledGame {
 #[derive(Clone)]
 pub enum LaunchTarget {
     Epic(String),
+    #[cfg(any(target_os = "macos", windows))]
     Gog(gog::Target),
     #[cfg(windows)]
     Xbox(String),
@@ -65,6 +70,7 @@ impl LaunchTarget {
     pub fn open(&self) -> io::Result<()> {
         match self {
             Self::Epic(uri) => open::that(uri).map_err(io::Error::other),
+            #[cfg(any(target_os = "macos", windows))]
             Self::Gog(target) => gog::launch(target),
             #[cfg(windows)]
             Self::Xbox(aumid) => xbox::activate(aumid),
@@ -74,7 +80,10 @@ impl LaunchTarget {
 
 pub fn installed() -> (Vec<InstalledGame>, Option<String>) {
     let mut games = BTreeMap::new();
-    for game in epic::discover().into_iter().chain(gog::discover()) {
+    let installed = epic::discover();
+    #[cfg(any(target_os = "macos", windows))]
+    let installed = installed.into_iter().chain(gog::discover());
+    for game in installed {
         games.entry(game.id.clone()).or_insert(game);
     }
     #[cfg(windows)]
