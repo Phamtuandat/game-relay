@@ -1,0 +1,22 @@
+[package]
+name = "steam-relay"
+version = "0.1.0"
+edition = "2021"
+description = "A unified launcher for Steam accounts"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-single-instance = "2"
+tauri-plugin-opener = "2"
+dirs = "6"
+reqwest = { version = "0.12", default-features = false, features = ["default-tls", "json", "system-proxy"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sysinfo = { version = "0.37", default-features = false, features = ["system"] }
+tempfile = "3"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
