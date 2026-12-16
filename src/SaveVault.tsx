@@ -15,7 +15,7 @@ type SaveSnapshot = {
   bytes: number;
   recovery: boolean;
 };
-type Vault = { path: string; custom: boolean; snapshots: SaveSnapshot[]; unreadable: number };
+type Vault = { path: string; custom: boolean; snapshots: SaveSnapshot[]; unreadable: number; recoveryError?: string };
 type RestoreTarget = { token: string; path: string; exists: boolean };
 
 const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
@@ -131,6 +131,7 @@ export function SaveVault({ gameName = '', demo, close }: { gameName?: string; d
     <p className="modal-copy">{demo
       ? 'Backups and restores are available in the Game Relay desktop app.'
       : 'Close the game before backing up or restoring. Use the same save profile with any compatible installation.'}</p>
+    {vault?.recoveryError && <div className="settings-message error" role="alert">{vault.recoveryError}</div>}
 
     {restore ? <section className="restore-confirmation" aria-label="Confirm restore">
       <h3>Restore {restore.snapshot.name}?</h3>

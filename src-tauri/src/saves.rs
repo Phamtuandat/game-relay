@@ -10,12 +10,18 @@ use std::{
 };
 use tauri::{AppHandle, Manager};
 use tauri_plugin_dialog::{DialogExt, FileDialogBuilder, FilePath};
-use tempfile::TempPath;
 use uuid::Uuid;
+
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
 const FORMAT: u32 = 1;
 const MANIFEST: &str = "snapshot.json";
 const PAYLOAD: &str = "save";
+const PREVIOUS: &str = "previous";
+const RESTORE_COMMITTED: &str = "committed";
+const RESTORE_STAGE: &str = ".game-relay-restore-";
+const RESTORE_JOURNAL: &str = "save-restore.json";
 
 #[derive(Default)]
 pub(crate) struct State(Mutex<Option<RestoreTarget>>);
@@ -47,10 +53,12 @@ struct Manifest {
     entries: Vec<Entry>,
 }
 
-#[derive(Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Deserialize, Serialize)]
 struct Entry {
     path: String,
     file: Option<FileDigest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mode: Option<u32>,
 }
 
 #[derive(Deserialize, Eq, PartialEq, Serialize)]
@@ -66,6 +74,8 @@ pub(crate) struct VaultView {
     custom: bool,
     snapshots: Vec<SnapshotInfo>,
     unreadable: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recovery_error: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -81,6 +91,18 @@ pub(crate) struct RestoreTarget {
 struct Vault {
     root: PathBuf,
     custom: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+struct RestoreJournal {
+    target: PathBuf,
+    stage: PathBuf,
+}
+
+impl RestoreJournal {
+    fn record(&self, app_data: &Path) -> io::Result<()> {
+        atomic_write(&app_data.join(RESTORE_JOURNAL), &serde_json::to_vec(self)?)
+    }
 }
 
 impl Vault {
@@ -141,6 +163,7 @@ impl Vault {
             custom: self.custom,
             snapshots,
             unreadable,
+            recovery_error: None,
         })
     }
 
@@ -168,7 +191,7 @@ impl Vault {
         source: &Path,
         profile: String,
         kind: SaveKind,
-        recovery: bool,
+        recovery_for: Option<&Path>,
     ) -> io::Result<SnapshotInfo> {
         require_kind(source, kind)?;
         let stage = tempfile::Builder::new()
@@ -176,7 +199,7 @@ impl Vault {
             .tempdir_in(&self.root)?;
         let entries = copy_payload(source, &stage.path().join(PAYLOAD))?;
         let file_count = entries.iter().filter(|entry| entry.file.is_some()).count();
-        if file_count == 0 && !recovery {
+        if file_count == 0 && recovery_for.is_none() {
             return Err(io::Error::other("This folder has no files to back up."));
         }
         let info = SnapshotInfo {
@@ -186,7 +209,8 @@ impl Vault {
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_millis() as u64,
-            name: source
+            name: recovery_for
+                .unwrap_or(source)
                 .file_name()
                 .unwrap_or_default()
                 .to_string_lossy()
@@ -198,7 +222,7 @@ impl Vault {
                 .filter_map(|entry| entry.file.as_ref())
                 .map(|file| file.bytes)
                 .sum(),
-            recovery,
+            recovery: recovery_for.is_some(),
         };
         let manifest = Manifest {
             format: FORMAT,
@@ -209,25 +233,43 @@ impl Vault {
             &stage.path().join(MANIFEST),
             &serde_json::to_vec(&manifest)?,
         )?;
+        sync_directory(stage.path())?;
         fs::rename(stage.path(), self.root.join(manifest.info.id.to_string()))?;
+        sync_directory(&self.root)?;
         Ok(manifest.info)
     }
 
-    fn restore(&self, manifest: &Manifest, target: &RestoreTarget) -> io::Result<()> {
+    fn restore(
+        &self,
+        app_data: &Path,
+        manifest: &Manifest,
+        target: &RestoreTarget,
+    ) -> io::Result<()> {
+        recover_restore(app_data)?;
         let parent = target
             .path
             .parent()
             .ok_or_else(|| io::Error::other("Invalid restore location."))?;
-        let stage = tempfile::Builder::new()
-            .prefix(".game-relay-restore-")
-            .tempdir_in(parent)?;
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(RESTORE_STAGE);
+        #[cfg(unix)]
+        builder.permissions(fs::Permissions::from_mode(0o700));
+        let stage = builder.tempdir_in(parent)?;
         let staged_save = stage.path().join(PAYLOAD);
         require_kind(
             &self.root.join(manifest.info.id.to_string()),
             SaveKind::Folder,
         )?;
         let source = self.root.join(manifest.info.id.to_string()).join(PAYLOAD);
-        if copy_payload(&source, &staged_save)? != manifest.entries {
+        let copied = copy_payload(&source, &staged_save)?;
+        if !copied
+            .iter()
+            .map(|entry| (&entry.path, &entry.file))
+            .eq(manifest
+                .entries
+                .iter()
+                .map(|entry| (&entry.path, &entry.file)))
+        {
             return Err(io::Error::other("The backup is damaged or hasn’t finished syncing. The destination was left intact."));
         }
 
@@ -236,49 +278,240 @@ impl Vault {
                 "The destination changed. Choose it again before restoring.",
             ));
         }
-        if manifest.info.kind == SaveKind::File {
-            let staged_save = TempPath::try_from_path(staged_save)?;
-            if target.exists {
-                self.backup(
-                    &target.path,
-                    manifest.info.profile.clone(),
-                    SaveKind::File,
-                    true,
-                )?;
-                return staged_save
-                    .persist(&target.path)
-                    .map_err(|error| error.error);
-            }
-            return staged_save
-                .persist_noclobber(&target.path)
-                .map_err(|error| error.error);
-        }
         if !target.exists {
-            return Err(io::Error::other(
-                "Choose an existing folder to restore into.",
-            ));
+            if manifest.info.kind != SaveKind::File {
+                return Err(io::Error::other(
+                    "Choose an existing folder to restore into.",
+                ));
+            }
+            #[cfg(unix)]
+            apply_save_modes(&staged_save, &manifest.entries, None)?;
+            rename_to_empty(&staged_save, &target.path)?;
+            return sync_directory(parent);
         }
 
-        self.backup(
-            &target.path,
-            manifest.info.profile.clone(),
-            manifest.info.kind,
-            true,
-        )?;
-        let previous = stage.path().join("previous");
-        fs::rename(&target.path, &previous)?;
-        if let Err(error) = fs::rename(staged_save, &target.path) {
-            if let Err(rollback) = fs::rename(previous, &target.path) {
-                let recovery = stage.keep();
-                return Err(io::Error::other(format!(
-                    "Restore failed ({error}) and the previous save couldn’t be moved back ({rollback}). It is backed up in Save Vault and also at {}.",
-                    recovery.join("previous").display()
-                )));
+        let journal = RestoreJournal {
+            target: target.path.clone(),
+            stage: stage.path().to_owned(),
+        };
+        sync_directory(&journal.stage)?;
+        sync_directory(parent)?;
+        journal.record(app_data)?;
+        let _ = stage.keep();
+
+        let result = (|| {
+            sync_directory(app_data)?;
+            require_kind(&target.path, manifest.info.kind)?;
+            let previous = journal.stage.join(PREVIOUS);
+            rename_to_empty(&target.path, &previous)?;
+            sync_directory(&journal.stage)?;
+            sync_directory(parent)?;
+
+            // New writes through the original path can no longer change this copy.
+            self.backup(
+                &previous,
+                manifest.info.profile.clone(),
+                manifest.info.kind,
+                Some(&target.path),
+            )?;
+            #[cfg(unix)]
+            apply_save_modes(&staged_save, &manifest.entries, Some(&previous))?;
+            rename_to_empty(&staged_save, &target.path)
+        })();
+        match (result, recover_restore(app_data)) {
+            (Ok(()), recovery) | (recovery, Ok(())) => recovery,
+            (Err(error), Err(recovery)) => Err(io::Error::other(format!("{error} {recovery}"))),
+        }
+    }
+}
+
+fn recover_restore(app_data: &Path) -> io::Result<()> {
+    let path = app_data.join(RESTORE_JOURNAL);
+    let journal: RestoreJournal = match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let parent = journal
+        .target
+        .parent()
+        .filter(|parent| {
+            journal.target.is_absolute()
+                && journal.stage.parent() == Some(*parent)
+                && journal
+                    .stage
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with(RESTORE_STAGE))
+                && journal.stage != journal.target
+        })
+        .ok_or_else(|| io::Error::other("The save restore record has an invalid location."))?;
+    let previous = journal.stage.join(PREVIOUS);
+    let recovery_error = |error: io::Error| {
+        io::Error::other(format!(
+            "Could not finish save recovery for {}. The previous save location is {}. {error}",
+            journal.target.display(),
+            previous.display()
+        ))
+    };
+
+    (|| {
+        require_kind(parent, SaveKind::Folder)?;
+        if exists(&journal.stage)? {
+            require_kind(&journal.stage, SaveKind::Folder)?;
+            let committed = journal.stage.join(RESTORE_COMMITTED);
+            if !exists(&committed)? && exists(&previous)? {
+                if !exists(&journal.target)? {
+                    rename_to_empty(&previous, &journal.target)?;
+                } else if exists(&journal.stage.join(PAYLOAD))? {
+                    return Err(io::Error::other(
+                        "Move the newly created destination aside, then reopen Save Vault to recover the previous save.",
+                    ));
+                } else {
+                    // Keep this marker until the previous tree is fully removed.
+                    sync_directory(parent)?;
+                    atomic_write(&committed, b"")?;
+                }
+                sync_directory(parent)?;
+                sync_directory(&journal.stage)?;
             }
-            return Err(error);
+            if exists(&previous)? {
+                remove_restore_tree(&previous)?;
+                sync_directory(&journal.stage)?;
+            }
+            remove_restore_tree(&journal.stage)?;
+        }
+        sync_directory(parent)?;
+        fs::remove_file(path)?;
+        sync_directory(app_data)
+    })()
+    .map_err(recovery_error)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn rename_to_empty(source: &Path, target: &Path) -> io::Result<()> {
+    use rustix::fs::{renameat_with, RenameFlags, CWD};
+    Ok(renameat_with(
+        CWD,
+        source,
+        CWD,
+        target,
+        RenameFlags::NOREPLACE,
+    )?)
+}
+
+#[cfg(windows)]
+fn rename_to_empty(source: &Path, target: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::{
+        core::PCWSTR,
+        Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH},
+    };
+
+    fn native_path(path: &Path) -> io::Result<Vec<u16>> {
+        let (parent, name) = path
+            .parent()
+            .zip(path.file_name())
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        // Canonicalizing the parent supplies a verbatim path for long and UNC paths.
+        Ok(fs::canonicalize(parent)?
+            .join(name)
+            .as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect())
+    }
+
+    let source = native_path(source)?;
+    let target = native_path(target)?;
+    // Without REPLACE_EXISTING, a concurrent writer's file or folder is left alone.
+    unsafe {
+        MoveFileExW(
+            PCWSTR(source.as_ptr()),
+            PCWSTR(target.as_ptr()),
+            MOVEFILE_WRITE_THROUGH,
+        )
+    }
+    .map_err(io::Error::other)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+fn rename_to_empty(source: &Path, target: &Path) -> io::Result<()> {
+    if exists(target)? {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    fs::rename(source, target)
+}
+
+fn sync_directory(_path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    match File::open(_path)?.sync_all() {
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
+            ) => {}
+        result => result?,
+    }
+    Ok(())
+}
+
+fn remove_restore_tree(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    fn allow_directory_removal(path: &Path) -> io::Result<()> {
+        let permissions = fs::symlink_metadata(path)?.permissions();
+        if permissions.mode() & 0o700 != 0o700 {
+            fs::set_permissions(path, fs::Permissions::from_mode(permissions.mode() | 0o700))?;
+        }
+        for child in fs::read_dir(path)? {
+            let child = child?;
+            if child.file_type()?.is_dir() {
+                allow_directory_removal(&child.path())?;
+            }
         }
         Ok(())
     }
+
+    if !fs::symlink_metadata(path)?.is_dir() {
+        return fs::remove_file(path);
+    }
+    match fs::remove_dir_all(path) {
+        #[cfg(unix)]
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            allow_directory_removal(path)?;
+            fs::remove_dir_all(path)
+        }
+        result => result,
+    }
+}
+
+#[cfg(unix)]
+fn apply_save_modes(root: &Path, entries: &[Entry], previous: Option<&Path>) -> io::Result<()> {
+    // Apply directory permissions after their children, while the tree is still accessible.
+    for entry in entries.iter().rev() {
+        let under = |root: &Path| {
+            if entry.path.is_empty() {
+                root.to_owned()
+            } else {
+                root.join(&entry.path)
+            }
+        };
+        let folder = entry.file.is_none();
+        let mode = entry
+            .mode
+            .or_else(|| {
+                let metadata = fs::symlink_metadata(under(previous?)).ok()?;
+                if (folder && metadata.is_dir()) || (!folder && metadata.is_file()) {
+                    Some(metadata.permissions().mode())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(if folder { 0o700 } else { 0o600 });
+        let staged = File::open(under(root))?;
+        staged.set_permissions(fs::Permissions::from_mode(mode & 0o777))?;
+        staged.sync_all()?;
+    }
+    Ok(())
 }
 
 fn entry_kind(path: &Path, metadata: &Metadata) -> io::Result<SaveKind> {
@@ -334,8 +567,17 @@ fn copy_entry(
     entries: &mut Vec<Entry>,
 ) -> io::Result<()> {
     let metadata = fs::symlink_metadata(source)?;
+    #[cfg(unix)]
+    let mode = Some(metadata.permissions().mode() & 0o777);
+    #[cfg(not(unix))]
+    let mode = None;
     match entry_kind(source, &metadata)? {
         SaveKind::Folder => {
+            #[cfg(unix)]
+            fs::DirBuilder::new()
+                .mode(mode.unwrap_or_default() | 0o700)
+                .create(destination)?;
+            #[cfg(not(unix))]
             fs::create_dir(destination)?;
             for child in fs::read_dir(source)? {
                 let child = child?;
@@ -350,11 +592,20 @@ fn copy_entry(
                 };
                 copy_entry(&child.path(), &destination.join(name), child_path, entries)?;
             }
-            entries.push(Entry { path, file: None });
+            sync_directory(destination)?;
+            entries.push(Entry {
+                path,
+                file: None,
+                mode,
+            });
         }
         SaveKind::File => {
             let mut input = File::open(source)?;
-            let mut output = File::create_new(destination)?;
+            let mut options = File::options();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            options.mode(mode.unwrap_or_default() | 0o600);
+            let mut output = options.open(destination)?;
             let mut buffer = vec![0; 64 * 1024];
             let mut hasher = Sha256::new();
             let mut bytes = 0;
@@ -380,6 +631,7 @@ fn copy_entry(
                     bytes,
                     sha256: hasher.finalize().into(),
                 }),
+                mode,
             });
         }
     }
@@ -466,9 +718,24 @@ async fn access<T: Send + 'static>(
     .map_err(|error| error.to_string())?
 }
 
+pub(crate) fn recover_on_startup(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        // Save Vault retries and displays the error if this attempt needs user action.
+        let _ = access(app, |_, app_data, _| recover_restore(app_data)).await;
+    });
+}
+
 #[tauri::command]
 pub(crate) async fn save_vault(app: AppHandle) -> Result<VaultView, String> {
-    access(app, |_, app_data, _| Vault::open(app_data)?.view()).await
+    access(app, |_, app_data, _| {
+        let recovery_error = recover_restore(app_data)
+            .err()
+            .map(|error| error.to_string());
+        let mut view = Vault::open(app_data)?.view()?;
+        view.recovery_error = recovery_error;
+        Ok(view)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -531,7 +798,7 @@ pub(crate) async fn backup_save(
         };
         let (source, _) = save_path(app, &vault, app_data, &source, kind, false)?;
         vault
-            .backup(&source, profile.to_owned(), kind, false)
+            .backup(&source, profile.to_owned(), kind, None)
             .map(Some)
     })
     .await
@@ -604,7 +871,7 @@ pub(crate) async fn restore_save(app: AppHandle, token: Uuid) -> Result<(), Stri
                 "The destination changed. Choose it again before restoring.",
             ));
         }
-        vault.restore(&manifest, &target)
+        vault.restore(app_data, &manifest, &target)
     })
     .await
 }
@@ -615,6 +882,7 @@ mod tests {
 
     fn restore(vault: &Vault, snapshot: &SnapshotInfo, path: &Path) -> io::Result<()> {
         vault.restore(
+            path.parent().unwrap(),
             &vault.manifest(snapshot.id)?,
             &RestoreTarget {
                 token: Uuid::new_v4(),
@@ -637,7 +905,7 @@ mod tests {
         fs::write(destination.join("old.sav"), b"second playthrough").unwrap();
 
         let snapshot = vault
-            .backup(&source, "Same game".into(), SaveKind::Folder, false)
+            .backup(&source, "Same game".into(), SaveKind::Folder, None)
             .unwrap();
         restore(&vault, &snapshot, &destination).unwrap();
 
@@ -669,7 +937,7 @@ mod tests {
         let destination = work.path().join("account2.sav");
         fs::write(&source, b"my save").unwrap();
         let snapshot = vault
-            .backup(&source, "My profile".into(), SaveKind::File, false)
+            .backup(&source, "My profile".into(), SaveKind::File, None)
             .unwrap();
 
         let moved = work.path().join("Game Relay Saves");
@@ -705,7 +973,7 @@ mod tests {
         fs::write(source.join("slot.dat"), b"second slot").unwrap();
         fs::write(destination.join("save.dat"), b"current progress").unwrap();
         let snapshot = vault
-            .backup(&source, "My profile".into(), SaveKind::Folder, false)
+            .backup(&source, "My profile".into(), SaveKind::Folder, None)
             .unwrap();
 
         let payload = vault.root.join(snapshot.id.to_string()).join(PAYLOAD);
@@ -722,6 +990,172 @@ mod tests {
         assert_eq!(vault.view().unwrap().snapshots.len(), 1);
     }
 
+    fn interrupted_folder_restore(root: &Path) -> RestoreJournal {
+        let target = root.join("live");
+        let stage = root.join(format!("{RESTORE_STAGE}test"));
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("progress.sav"), b"latest progress").unwrap();
+        fs::create_dir_all(stage.join(PAYLOAD)).unwrap();
+        fs::write(stage.join(PAYLOAD).join("progress.sav"), b"old progress").unwrap();
+        let journal = RestoreJournal { target, stage };
+        journal.record(root).unwrap();
+        rename_to_empty(&journal.target, &journal.stage.join(PREVIOUS)).unwrap();
+        journal
+    }
+
+    #[test]
+    fn interrupted_restore_rolls_back_without_the_vault() {
+        let work = tempfile::tempdir().unwrap();
+        let journal = interrupted_folder_restore(work.path());
+
+        recover_restore(work.path()).unwrap();
+        recover_restore(work.path()).unwrap();
+
+        assert_eq!(
+            fs::read(journal.target.join("progress.sav")).unwrap(),
+            b"latest progress"
+        );
+        assert!(!journal.stage.exists());
+        assert!(!work.path().join(RESTORE_JOURNAL).exists());
+    }
+
+    #[test]
+    fn a_recreated_destination_does_not_replace_either_save() {
+        let work = tempfile::tempdir().unwrap();
+        let journal = interrupted_folder_restore(work.path());
+        fs::create_dir(&journal.target).unwrap();
+
+        assert!(rename_to_empty(&journal.stage.join(PAYLOAD), &journal.target).is_err());
+        assert!(recover_restore(work.path()).is_err());
+        assert!(journal.target.is_dir());
+        assert_eq!(
+            fs::read(journal.stage.join(PREVIOUS).join("progress.sav")).unwrap(),
+            b"latest progress"
+        );
+
+        fs::remove_dir(&journal.target).unwrap();
+        recover_restore(work.path()).unwrap();
+        assert_eq!(
+            fs::read(journal.target.join("progress.sav")).unwrap(),
+            b"latest progress"
+        );
+    }
+
+    #[test]
+    fn restart_keeps_a_restore_that_has_already_been_installed() {
+        let work = tempfile::tempdir().unwrap();
+        let journal = interrupted_folder_restore(work.path());
+        rename_to_empty(&journal.stage.join(PAYLOAD), &journal.target).unwrap();
+
+        recover_restore(work.path()).unwrap();
+
+        assert_eq!(
+            fs::read(journal.target.join("progress.sav")).unwrap(),
+            b"old progress"
+        );
+        assert!(!journal.stage.exists());
+        assert!(!work.path().join(RESTORE_JOURNAL).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_backup_failure_puts_the_original_folder_back() {
+        let work = tempfile::tempdir().unwrap();
+        let vault = Vault::local(work.path()).unwrap();
+        let source = work.path().join("source");
+        let target = work.path().join("live");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&target).unwrap();
+        fs::write(source.join("progress.sav"), b"backup progress").unwrap();
+        fs::write(target.join("progress.sav"), b"latest progress").unwrap();
+        std::os::unix::fs::symlink(source.join("progress.sav"), target.join("link")).unwrap();
+        let snapshot = vault
+            .backup(&source, "My profile".into(), SaveKind::Folder, None)
+            .unwrap();
+
+        assert!(restore(&vault, &snapshot, &target).is_err());
+
+        assert_eq!(
+            fs::read(target.join("progress.sav")).unwrap(),
+            b"latest progress"
+        );
+        assert!(fs::symlink_metadata(target.join("link"))
+            .unwrap()
+            .is_symlink());
+        assert_eq!(vault.view().unwrap().snapshots.len(), 1);
+        assert!(!work.path().join(RESTORE_JOURNAL).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_uses_the_snapshot_modes_even_if_payload_modes_have_changed() {
+        let work = tempfile::tempdir().unwrap();
+        let vault = Vault::local(work.path()).unwrap();
+        let source = work.path().join("source");
+        let target = work.path().join("live");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&target).unwrap();
+        fs::write(source.join("progress.sav"), b"backup progress").unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(
+            source.join("progress.sav"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        let snapshot = vault
+            .backup(&source, "My profile".into(), SaveKind::Folder, None)
+            .unwrap();
+        let payload = vault.root.join(snapshot.id.to_string()).join(PAYLOAD);
+        fs::set_permissions(&payload, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(
+            payload.join("progress.sav"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+
+        restore(&vault, &snapshot, &target).unwrap();
+
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(target.join("progress.sav"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_snapshot_keeps_the_destination_mode() {
+        let work = tempfile::tempdir().unwrap();
+        let vault = Vault::local(work.path()).unwrap();
+        let source = work.path().join("source.sav");
+        let target = work.path().join("live.sav");
+        fs::write(&source, b"backup progress").unwrap();
+        fs::write(&target, b"latest progress").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+        let snapshot = vault
+            .backup(&source, "My profile".into(), SaveKind::File, None)
+            .unwrap();
+        let mut manifest = vault.manifest(snapshot.id).unwrap();
+        manifest.entries[0].mode = None;
+        let manifest_path = vault.root.join(snapshot.id.to_string()).join(MANIFEST);
+        atomic_write(&manifest_path, &serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+        restore(&vault, &snapshot, &target).unwrap();
+
+        assert_eq!(fs::read(&target).unwrap(), b"backup progress");
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_link_inside_a_save_folder_cannot_publish_a_backup() {
@@ -734,7 +1168,7 @@ mod tests {
         std::os::unix::fs::symlink(&outside, source.join("link")).unwrap();
 
         assert!(vault
-            .backup(&source, "My profile".into(), SaveKind::Folder, false)
+            .backup(&source, "My profile".into(), SaveKind::Folder, None)
             .is_err());
         assert_eq!(fs::read_dir(vault.root).unwrap().count(), 0);
     }

@@ -1073,12 +1073,13 @@ dependencies = [
 
 [[package]]
 name = "game-relay"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "dirs 6.0.0",
  "dunce",
  "open",
  "reqwest 0.12.28",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

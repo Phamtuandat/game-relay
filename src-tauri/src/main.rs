@@ -261,6 +261,10 @@ fn main() {
         .manage(artwork::State::default())
         .manage(steam_launch::State::default())
         .manage(saves::State::default())
+        .setup(|app| {
+            saves::recover_on_startup(app.handle().clone());
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             library_snapshot,
             sync_library,
