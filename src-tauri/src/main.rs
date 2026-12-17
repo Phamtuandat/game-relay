@@ -2,9 +2,12 @@
 
 mod artwork;
 mod clients;
+mod downloads;
+mod launch_engine;
 mod library;
 mod platform;
 mod saves;
+mod steam_auth;
 mod steam_launch;
 mod vdf;
 
@@ -21,13 +24,6 @@ struct State {
     cache: Mutex<()>,
     scan: Mutex<()>,
     launch_targets: Mutex<BTreeMap<String, clients::LaunchTarget>>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct LaunchResult {
-    account_id: Option<String>,
-    installed: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -74,13 +70,19 @@ fn detected() -> Result<Steam, String> {
     Steam::detect().ok_or_else(|| "Game Relay couldn’t find the Steam desktop app.".into())
 }
 
-fn ensure_account(id: &str) -> Result<(), String> {
+fn ensure_account(app: &AppHandle, id: &str) -> Result<(), String> {
+    if read_cache(&cache_path(app)?)?
+        .relay_accounts
+        .contains_key(id)
+    {
+        return Ok(());
+    }
     let accounts = library::saved_accounts(&detected()?).map_err(|error| error.to_string())?;
     accounts
         .iter()
         .any(|account| account.id == id)
         .then_some(())
-        .ok_or_else(|| "Steam no longer remembers that account on this computer.".into())
+        .ok_or_else(|| "Sign in to this account in Game Relay or Steam first.".into())
 }
 
 #[tauri::command]
@@ -92,31 +94,35 @@ async fn library_snapshot(app: AppHandle) -> Result<Snapshot, String> {
             .lock()
             .map_err(|_| "The library scan is unavailable.")?;
         let mut notices = Vec::new();
-        let mut snapshot = if let Some(steam) = Steam::detect() {
-            let cache = match cache_path(&app).and_then(|path| read_cache(&path)) {
-                Ok(cache) => cache,
-                Err(error) => {
-                    notices.push(error);
-                    Cache::default()
-                }
-            };
-            let mut snapshot = library::snapshot(&steam, &cache);
-            notices.extend(snapshot.notice.take());
+        let cache = match cache_path(&app).and_then(|path| read_cache(&path)) {
+            Ok(cache) => cache,
+            Err(error) => {
+                notices.push(error);
+                Cache::default()
+            }
+        };
+        let steam = Steam::detect();
+        let mut snapshot = library::snapshot(steam.as_ref(), &cache);
+        notices.extend(snapshot.notice.take());
+        if let Some(steam) = steam {
             for game in &snapshot.games {
                 if let Some(id) = game.app_id.filter(|_| game.download.is_some()) {
                     steam_launch::watch(&app, steam.clone(), id, steam_launch::Watch::Download);
                 }
             }
-            snapshot
-        } else {
-            Snapshot::default()
-        };
+        }
         let (installed, notice) = clients::installed();
         notices.extend(notice);
         snapshot.clients = clients::supported();
         snapshot
             .games
             .extend(installed.iter().map(library::Game::installed));
+        if let Err(error) = launch_engine::populate(&app, &mut snapshot.games) {
+            notices.push(error);
+        }
+        if let Err(error) = downloads::populate(&app, &mut snapshot.games) {
+            notices.push(error);
+        }
         snapshot.notice = (!notices.is_empty()).then(|| notices.join("\n"));
         let targets = installed
             .into_iter()
@@ -139,7 +145,7 @@ async fn sync_library(
     account_id: String,
     api_key: String,
 ) -> Result<usize, String> {
-    ensure_account(&account_id)?;
+    ensure_account(&app, &account_id)?;
     let games = library::fetch_owned(&api_key, &account_id).await?;
     let ids: Vec<_> = games.iter().map(|game| game.appid).collect();
     let count = games.len();
@@ -152,7 +158,7 @@ async fn sync_library(
 
 #[tauri::command]
 async fn import_games(app: AppHandle, account_id: String, input: String) -> Result<usize, String> {
-    ensure_account(&account_id)?;
+    ensure_account(&app, &account_id)?;
     let games = library::parse_manual(&input)?;
     let ids: Vec<_> = games.iter().map(|game| game.appid).collect();
     let count = games.len();
@@ -191,7 +197,8 @@ fn open_steam_page(app: AppHandle, page: &str) -> Result<(), String> {
     let url = match page {
         "api-key" => "https://steamcommunity.com/dev/apikey",
         "download" => "https://store.steampowered.com/about/",
-        _ => return Err("Unknown Steam page.".into()),
+        "openttd" => "https://github.com/OpenTTD/OpenTTD/releases/tag/15.3",
+        _ => return Err("Unknown download or help page.".into()),
     };
     app.opener()
         .open_url(url, None::<&str>)
@@ -199,13 +206,21 @@ fn open_steam_page(app: AppHandle, page: &str) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn launch_game(app: AppHandle, game_id: String) -> Result<LaunchResult, String> {
-    tauri::async_runtime::spawn_blocking(move || launch(&app, &game_id))
+async fn launch_game(
+    app: AppHandle,
+    game_id: String,
+    mode_override: Option<launch_engine::Mode>,
+) -> Result<launch_engine::LaunchResult, launch_engine::LaunchError> {
+    tauri::async_runtime::spawn_blocking(move || launch(&app, &game_id, mode_override))
         .await
         .map_err(|error| error.to_string())?
 }
 
-fn launch(app: &AppHandle, game_id: &str) -> Result<LaunchResult, String> {
+fn launch(
+    app: &AppHandle,
+    game_id: &str,
+    mode_override: Option<launch_engine::Mode>,
+) -> Result<launch_engine::LaunchResult, launch_engine::LaunchError> {
     let state = app.state::<State>();
     let _guard = state
         .launch
@@ -220,31 +235,7 @@ fn launch(app: &AppHandle, game_id: &str) -> Result<LaunchResult, String> {
             },
         );
     };
-    if let Some(id) = game_id.strip_prefix("steam:") {
-        let app_id = id
-            .parse::<u32>()
-            .ok()
-            .filter(|id| *id > 0)
-            .ok_or("Invalid Steam App ID.")?;
-        let steam = detected()?;
-        let cache = read_cache(&cache_path(app)?).unwrap_or_default();
-        return steam_launch::run(app, &steam, &cache, app_id, progress);
-    }
-    let target = state
-        .launch_targets
-        .lock()
-        .map_err(|_| "The installed game list is unavailable.")?
-        .get(game_id)
-        .cloned()
-        .ok_or("This game is no longer in the library. Refresh and try again.")?;
-    progress(3);
-    target
-        .open()
-        .map_err(|error| format!("The game client couldn’t open this installation. {error}"))?;
-    Ok(LaunchResult {
-        account_id: None,
-        installed: true,
-    })
+    launch_engine::run(app, game_id, mode_override, progress)
 }
 
 fn main() {
@@ -260,6 +251,9 @@ fn main() {
         .manage(State::default())
         .manage(artwork::State::default())
         .manage(steam_launch::State::default())
+        .manage(steam_auth::State::default())
+        .manage(downloads::State::default())
+        .manage(launch_engine::Sessions::default())
         .manage(saves::State::default())
         .setup(|app| {
             saves::recover_on_startup(app.handle().clone());
@@ -272,6 +266,20 @@ fn main() {
             open_steam,
             open_steam_page,
             launch_game,
+            steam_auth::begin_steam_auth,
+            steam_auth::steam_auth_progress,
+            steam_auth::submit_steam_guard,
+            steam_auth::cancel_steam_auth,
+            steam_auth::sync_steam_account,
+            steam_auth::remove_steam_account,
+            downloads::independent_status,
+            downloads::check_independent_content,
+            downloads::start_independent_download,
+            downloads::stop_independent_download,
+            downloads::open_independent_installation,
+            launch_engine::launch_options,
+            launch_engine::set_launch_mode,
+            launch_engine::choose_standalone,
             saves::save_vault,
             saves::set_save_vault,
             saves::backup_save,

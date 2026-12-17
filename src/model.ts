@@ -14,7 +14,26 @@ export interface Account {
   name: string;
   remembered: boolean;
   synced: boolean;
+  relayConnected?: boolean;
+  needsLogin?: boolean;
 }
+
+export type SteamAuthMethod = 'qr' | 'credentials';
+export type SteamAuthProgress =
+  | { kind: 'connecting' | 'mobileConfirmation' | 'signedIn' }
+  | { kind: 'qr'; url: string }
+  | { kind: 'emailCode' | 'deviceCode'; incorrect: boolean }
+  | { kind: 'error'; message: string };
+
+export const steamAuthApi = {
+  begin: (method: SteamAuthMethod, accountName?: string, password?: string, preferCode?: boolean) =>
+    invoke<string>('begin_steam_auth', { method, accountName, password, preferCode }),
+  progress: (attemptId: string) => invoke<SteamAuthProgress>('steam_auth_progress', { attemptId }),
+  submitCode: (attemptId: string, code: string) => invoke<void>('submit_steam_guard', { attemptId, code }),
+  cancel: (attemptId: string) => invoke<void>('cancel_steam_auth', { attemptId }),
+  sync: (accountId: string) => invoke<number>('sync_steam_account', { accountId }),
+  remove: (accountId: string) => invoke<void>('remove_steam_account', { accountId }),
+};
 
 interface GameAccount {
   id: string;
@@ -40,6 +59,46 @@ export interface SteamGameStatus {
   download: Download | null;
 }
 
+export interface ContentPlan {
+  build: number;
+  bytes: number;
+  packages: number[];
+  depots: { id: number; manifest: string }[];
+}
+
+export interface IndependentContentStatus {
+  appId: number;
+  phase: 'idle' | 'checking' | 'downloading' | 'pausing' | 'cancelling' | 'paused' | 'error';
+  bytes: number;
+  total: number;
+  pendingAccountId: string | null;
+  installed: { build: number; bytes: number; accountId: string; depots: ContentPlan['depots'] } | null;
+  error: string | null;
+}
+
+export const independentApi = {
+  status: (appId: number) => invoke<IndependentContentStatus>('independent_status', { appId }),
+  check: (appId: number, accountId: string) => invoke<ContentPlan>('check_independent_content', { appId, accountId }),
+  start: (appId: number, accountId: string) => invoke<IndependentContentStatus>('start_independent_download', { appId, accountId }),
+  stop: (appId: number, action: 'pause' | 'cancel') => invoke<IndependentContentStatus>('stop_independent_download', { appId, action }),
+  open: (appId: number) => invoke<void>('open_independent_installation', { appId }),
+};
+
+export type LaunchMode = 'nativeSteam' | 'silent';
+
+export interface LaunchOptions {
+  mode: LaunchMode;
+  standalone: string | null;
+  setup: { archive: string; executable: string } | null;
+  silentUnavailable: string | null;
+}
+
+export interface SilentSession {
+  appId: number;
+  running: boolean;
+  error: string | null;
+}
+
 export interface Game {
   id: string;
   client: Client;
@@ -47,6 +106,9 @@ export interface Game {
   artworkAppId?: number;
   artwork?: SteamArtwork | null;
   download?: Download | null;
+  launchMode?: LaunchMode | null;
+  silentRunning?: boolean;
+  independentContent?: IndependentContentStatus | null;
   name: string;
   installed: boolean;
   accounts: GameAccount[];
@@ -66,6 +128,7 @@ export interface Snapshot {
 export interface LaunchResult {
   accountId: string | null;
   installed: boolean;
+  mode: LaunchMode | null;
 }
 
 export const desktop = isTauri();
@@ -114,18 +177,28 @@ export const demoSnapshot: Snapshot = {
 
 export const libraryApi = {
   snapshot: () => invoke<Snapshot>('library_snapshot'),
-  launch: (gameId: string) => invoke<LaunchResult>('launch_game', { gameId }),
+  launch: (gameId: string, modeOverride?: LaunchMode) => invoke<LaunchResult>('launch_game', { gameId, modeOverride }),
+  launchOptions: (appId: number) => invoke<LaunchOptions>('launch_options', { appId }),
+  setLaunchMode: (appId: number, mode: LaunchMode) => invoke<LaunchOptions>('set_launch_mode', { appId, mode }),
+  chooseStandalone: (appId: number) => invoke<LaunchOptions | null>('choose_standalone', { appId }),
   sync: (accountId: string, apiKey: string) => invoke<number>('sync_library', { accountId, apiKey }),
   import: (accountId: string, input: string) => invoke<number>('import_games', { accountId, input }),
   openSteam: () => invoke<void>('open_steam'),
-  openPage: (page: 'download' | 'api-key') => {
+  openPage: (page: 'download' | 'api-key' | 'openttd') => {
     if (desktop) return invoke<void>('open_steam_page', { page });
-    const url = page === 'download' ? 'https://store.steampowered.com/about/' : 'https://steamcommunity.com/dev/apikey';
-    window.open(url, '_blank', 'noopener,noreferrer');
+    const urls = {
+      download: 'https://store.steampowered.com/about/',
+      'api-key': 'https://steamcommunity.com/dev/apikey',
+      openttd: 'https://github.com/OpenTTD/OpenTTD/releases/tag/15.3',
+    };
+    window.open(urls[page], '_blank', 'noopener,noreferrer');
     return Promise.resolve();
   },
 };
 
 export function errorText(error: unknown): string {
+  if (typeof error === 'object' && error !== null && 'message' in error && typeof error.message === 'string') {
+    return error.message;
+  }
   return error instanceof Error ? error.message : String(error);
 }

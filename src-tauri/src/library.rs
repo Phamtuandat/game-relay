@@ -1,3 +1,4 @@
+// Game Relay is unofficial. Authorized use only. No piracy or DRM circumvention. See DISCLAIMER.md.
 use crate::{
     clients::{Client, InstalledGame},
     platform::{ClientStatus, Steam},
@@ -28,6 +29,16 @@ pub struct Account {
     pub name: String,
     pub remembered: bool,
     pub synced: bool,
+    pub relay_connected: bool,
+    pub needs_login: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayAccount {
+    pub name: String,
+    #[serde(default)]
+    pub needs_login: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -42,6 +53,8 @@ pub struct ImportedGame {
 pub struct Cache {
     pub synced: BTreeMap<String, Vec<ImportedGame>>,
     pub manual: BTreeMap<String, Vec<ImportedGame>>,
+    pub relay_accounts: BTreeMap<String, RelayAccount>,
+    pub relay_games: BTreeMap<String, Vec<ImportedGame>>,
 }
 
 #[derive(Serialize, Default)]
@@ -66,6 +79,9 @@ pub struct Game {
     pub installed: bool,
     pub download: Option<Download>,
     pub artwork: Option<crate::artwork::Artwork>,
+    pub launch_mode: Option<crate::launch_engine::Mode>,
+    pub silent_running: bool,
+    pub independent_content: Option<crate::downloads::Status>,
     pub accounts: Vec<GameAccount>,
     pub last_played: u64,
 }
@@ -173,29 +189,51 @@ pub fn current_account<'a>(
     None
 }
 
-pub fn snapshot(steam: &Steam, cache: &Cache) -> Snapshot {
-    let (saved, notice) = match saved_accounts(steam) {
-        Ok(saved) => (saved, None),
+pub fn snapshot(steam: Option<&Steam>, cache: &Cache) -> Snapshot {
+    let (saved, notice) = match steam.map(saved_accounts).transpose() {
+        Ok(saved) => (saved.unwrap_or_default(), None),
         Err(error) => (
             Vec::new(),
             Some(format!("Could not read Steam’s saved accounts. {error}")),
         ),
     };
-    let status = steam.status();
-    let current = current_account(&status, &saved);
+    let status = steam.map(Steam::status);
+    let current = status
+        .as_ref()
+        .and_then(|status| current_account(status, &saved));
     let games = collect_games(steam, &saved, cache);
-    let accounts = saved
+    let mut accounts: Vec<_> = saved
         .iter()
         .map(|account| Account {
             id: account.id.clone(),
             name: account.name.clone(),
             remembered: account.remembered,
-            synced: cache.synced.contains_key(&account.id),
+            synced: cache.synced.contains_key(&account.id)
+                || cache.relay_games.contains_key(&account.id),
+            relay_connected: cache.relay_accounts.contains_key(&account.id),
+            needs_login: cache
+                .relay_accounts
+                .get(&account.id)
+                .is_some_and(|account| account.needs_login),
         })
         .collect();
+    accounts.extend(
+        cache
+            .relay_accounts
+            .iter()
+            .filter(|(id, _)| !saved.iter().any(|account| &account.id == *id))
+            .map(|(id, account)| Account {
+                id: id.clone(),
+                name: account.name.clone(),
+                remembered: false,
+                synced: cache.relay_games.contains_key(id) || cache.synced.contains_key(id),
+                relay_connected: true,
+                needs_login: account.needs_login,
+            }),
+    );
     Snapshot {
-        steam_found: true,
-        steam_running: status.running,
+        steam_found: steam.is_some(),
+        steam_running: status.is_some_and(|status| status.running),
         current_account_id: current.map(|account| account.id.clone()),
         accounts,
         games,
@@ -204,9 +242,9 @@ pub fn snapshot(steam: &Steam, cache: &Cache) -> Snapshot {
     }
 }
 
-pub fn collect_games(steam: &Steam, accounts: &[SavedAccount], cache: &Cache) -> Vec<Game> {
+pub fn collect_games(steam: Option<&Steam>, accounts: &[SavedAccount], cache: &Cache) -> Vec<Game> {
     let mut games = BTreeMap::new();
-    for manifest in manifests(&steam.root) {
+    for manifest in steam.into_iter().flat_map(|steam| manifests(&steam.root)) {
         let game = entry(&mut games, manifest.app_id);
         game.installed |= manifest.installed();
         if let Some(download) = manifest.download() {
@@ -222,20 +260,31 @@ pub fn collect_games(steam: &Steam, accounts: &[SavedAccount], cache: &Cache) ->
             game.associate(&account.id, false, manifest.last_played);
         }
     }
-    for account in accounts {
+    let account_ids: BTreeSet<_> = accounts
+        .iter()
+        .map(|account| &account.id)
+        .chain(cache.relay_accounts.keys())
+        .collect();
+    for id in account_ids {
         for game in cache
             .synced
-            .get(&account.id)
+            .get(id)
             .into_iter()
-            .chain(cache.manual.get(&account.id))
+            .chain(cache.manual.get(id))
+            .chain(cache.relay_games.get(id))
             .flatten()
         {
             let entry = entry(&mut games, game.appid);
             if !game.name.trim().is_empty() {
                 entry.name.clone_from(&game.name);
             }
-            entry.associate(&account.id, true, 0);
+            entry.associate(id, true, 0);
         }
+    }
+    for (steam, account) in steam
+        .into_iter()
+        .flat_map(|steam| accounts.iter().map(move |account| (steam, account)))
+    {
         let local = steam
             .root
             .join("userdata")
@@ -420,7 +469,7 @@ pub fn manifest(root: &Path, id: u32) -> Option<AppManifest> {
         })
 }
 
-fn library_folders(root: &Path) -> BTreeSet<PathBuf> {
+pub(crate) fn library_folders(root: &Path) -> BTreeSet<PathBuf> {
     let base = root.join("steamapps");
     let mut paths = BTreeSet::from([base.clone()]);
     for list in [
@@ -453,7 +502,10 @@ pub fn choose_account<'a>(
     accounts: &'a [SavedAccount],
     current: Option<&'a SavedAccount>,
 ) -> Option<&'a SavedAccount> {
-    let confirmed_available = game.accounts.iter().any(|access| access.confirmed);
+    let confirmed_available = game
+        .accounts
+        .iter()
+        .any(|access| access.confirmed && accounts.iter().any(|account| account.id == access.id));
     if let Some(active) = current.filter(|active| {
         game.accounts.is_empty()
             || game
@@ -721,5 +773,51 @@ mod tests {
         );
         assert_eq!(game.accounts.len(), 2);
         assert_eq!(game.last_played, 100);
+    }
+
+    #[test]
+    fn shows_independent_libraries_without_a_steam_installation() {
+        let mut cache = Cache::default();
+        for (account_id, appid) in [("76561197960265729", 123), ("76561197960265730", 456)] {
+            cache.relay_accounts.insert(
+                account_id.into(),
+                RelayAccount {
+                    name: format!("Account {appid}"),
+                    needs_login: false,
+                },
+            );
+            cache.relay_games.insert(
+                account_id.into(),
+                vec![ImportedGame {
+                    appid,
+                    name: format!("Game {appid}"),
+                }],
+            );
+        }
+        let library = snapshot(None, &cache);
+        assert!(!library.steam_found);
+        assert!(library.current_account_id.is_none());
+        assert_eq!(library.accounts.len(), 2);
+        assert!(library
+            .accounts
+            .iter()
+            .all(|account| account.relay_connected && !account.remembered));
+        for game in library.games {
+            assert_eq!(game.accounts.len(), 1);
+            assert!(game.accounts[0].confirmed);
+            assert!(!game.installed);
+        }
+    }
+
+    #[test]
+    fn relay_only_account_does_not_override_the_active_native_account() {
+        let native = [account("native")];
+        let mut game = Game::default();
+        game.associate("native", false, 20);
+        game.associate("relay-only", true, 0);
+        assert_eq!(
+            choose_account(&game, &native, native.first()).unwrap().id,
+            "native"
+        );
     }
 }

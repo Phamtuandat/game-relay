@@ -25,12 +25,38 @@ Epic’s launcher can still display a prompt when it needs your attention. [Epic
 
 ## Use Game Relay
 
+Review and accept the [Legal Disclaimer](DISCLAIMER.md) before using Game Relay in either launcher-dependent or launcherless mode. Acceptance is stored locally. Changes to the disclaimer or clearing local storage will prompt you again. You can review it anytime under **Library settings → About → Legal Disclaimer**.
+
 1. Install your games through their desktop clients. Open Game Relay and refresh the library to discover them.
 2. For Steam account switching, sign in to each account once in Steam with **Remember me** selected. Leave Steam’s account picker on startup disabled for background switching.
-3. To add uninstalled Steam games, open **Library settings** and sync each account with a [Steam Web API key](https://steamcommunity.com/dev/apikey). Steam returns the games the key can access. Use **Manual import** to assign missing titles with one `AppID, Game name` per line. The imported library is saved locally and closing the dialog clears the key. [Steam GetOwnedGames documentation](https://partner.steamgames.com/doc/webapi/IPlayerService#GetOwnedGames)
+3. To add uninstalled Steam games, open **Library settings → Connect Steam account**. Sign in with a QR code or your Steam account name and password, complete Steam Guard if prompted, then select **Sync** next to the account. This works without the Steam desktop client. The **Web API key** and **Manual import** options remain available.
 4. Choose a game. For Steam games, Game Relay uses the current account when it has access. When another account is needed, it restarts Steam in the background and waits for the required account before sending the launch request. For uninstalled Steam games, Game Relay sends an installation request to Steam. [Steam client launch options](https://help.steampowered.com/en/faqs/view/0188-6BB7-D467-08E1)
 
 Game Relay retains Relay’s existing Steam library cache when you upgrade.
+
+### Game Relay Steam accounts
+
+Game Relay uses a separate SteamKit2 connection for each account action. It restores the session from Windows Credential Manager, macOS Keychain, or the Linux desktop’s Secret Service on demand when you sync. Steam issues replacement refresh tokens when permitted. If the session expires or Steam revokes it, reconnect the account. **Remove account** clears the Game Relay credential and its authenticated library cache. You can manage server-side authorizations in the Steam Mobile app.
+
+Steam Guard supports mobile approval and codes Steam offers by email or in the mobile app. If Steam offers an unsupported challenge, try QR sign-in. The library lists the games Steam returns for that account. Family sharing and games Steam omits from its owned-library response may need manual import. Independent sign-in provides library access. Steam handles entitlement and launching in Native Steam mode. [SteamKit2 documentation and releases](https://github.com/SteamRE/SteamKit/releases/tag/3.5.0)
+
+### Independent downloads
+
+Connect and sync a Steam account in Game Relay. On a game card, open **Launch options → Independent installation**, select the account, and choose **Check download availability**. Game Relay checks the account’s current Steam licenses and requests access to the public manifests for the matching depots. No Steam desktop client or Web API key is required. Game Relay rechecks access when you start or resume a download.
+
+Use **Pause** to keep partial files and **Resume** to continue after a pause, network failure, or app restart. **Cancel download** removes the partial files for that attempt. **Check for updates** compares the available build with the installed one. Game Relay checks disk space, verifies Steam’s whole-file hashes, and keeps the previous installation available until the update is verified. Temporary files can require space in addition to the final install size.
+
+Independent game files live under Game Relay’s `steam-content` application-data folder. The download engine uses HTTPS Steam content servers and its own installation registry, so Steam can continue running under another account. Independent installation and Silent compatibility are separate. Games that need Steam still use their Native Steam installation to launch.
+
+Independent downloads target entitled current public builds, the current platform and architecture, and English or language-neutral depots. Borrowed licenses, private and beta branches, Windows builds for Proton, shared redistributable installers, symlinked manifests, and layouts with conflicting depot files are outside the supported scope. Game Relay uses SteamKit2 directly and reuses the saved Game Relay session. DepotDownloader informed the entitlement and SteamPipe evaluation. [SteamKit2](https://github.com/SteamRE/SteamKit/releases/tag/3.5.0) · [DepotDownloader](https://github.com/SteamRE/DepotDownloader)
+
+### Steam launch modes
+
+Open **Launch options** on a Steam game card to choose its preferred mode. **Native Steam** is the default and uses Steam for sign-in, entitlement checks, installation, updates, and launch. **Silent** starts a verified standalone build with its own settings and saves. If that build is unavailable, Game Relay offers **Use Native Steam once** and keeps your saved preference.
+
+Silent currently supports **OpenTTD** on Windows x64, Windows ARM64 when Game Relay is built for ARM64, and Linux x64. Download and extract the [official OpenTTD 15.3 archive](https://github.com/OpenTTD/OpenTTD/releases/tag/15.3) outside the Steam library. On the OpenTTD card, open **Launch options → Use standalone build** and choose the executable listed in the dialog. OpenTTD can download its free base graphics on first launch. [OpenTTD installation guide](https://wiki.openttd.org/en/Manual/Installation)
+
+Silent can run while Steam is signed in to a different account or running another game. Close an existing OpenTTD session before opening a second one. Use **Silent saves** in Launch options to back up or restore the standalone save folder through Save Vault. Other Steam titles and macOS currently use Native Steam. Xbox PC, Epic Games, and GOG use their existing launch paths.
 
 Steam games appear automatically from the default library and additional folders registered with Steam. Active downloads and updates show their progress on the game card. Game Relay caches Steam cover and hero artwork on the device.
 
@@ -52,7 +78,7 @@ The vault works with local save files on macOS and Windows without a game client
 
 ## Develop and build
 
-Install Node.js 22.12 or later, npm, stable Rust, and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for your OS.
+Install Node.js 22.12 or later, npm, stable Rust, the .NET 10 SDK, and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for your OS. Desktop packages include the authentication runtime. The independent authentication feature on macOS and Linux follows [.NET runtime support](https://github.com/dotnet/core/blob/main/release-notes/10.0/supported-os.md).
 
 ```sh
 npm ci
@@ -80,7 +106,13 @@ Tauri writes packages under `src-tauri/target`, in the relevant `release/bundle`
 - Set `GAME_RELAY_EPIC_MANIFESTS` to the directory containing Epic Launcher `.item` manifests.
 - On macOS, set `GAME_RELAY_GOG_GAMES` to additional directories to scan for GOG app bundles. Separate multiple directories with `:`.
 
+### Build and test
+
+The disclaimer tests use installed Google Chrome by default. Set `BROWSER_CHANNEL=msedge` to use Microsoft Edge.
+
 ```sh
 npm run build
+npm test
 cargo test --locked --manifest-path src-tauri/Cargo.toml
+dotnet run --project steam-auth/tests/GameRelay.SteamAuth.Tests.csproj --configuration Release
 ```

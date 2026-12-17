@@ -6,3 +6,10 @@ src-tauri/gen/
 public/demo/
 .env
 .env.*
+
+steam-auth/bin/
+steam-auth/obj/
+steam-auth/tests/bin/
+steam-auth/tests/obj/
+src-tauri/auth-bin/*/*
+!src-tauri/auth-bin/*/.gitkeep

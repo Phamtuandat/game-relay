@@ -1,6 +1,6 @@
 [package]
 name = "game-relay"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2021"
 description = "A unified desktop game launcher"
 
@@ -22,6 +22,7 @@ sysinfo = { version = "0.37", default-features = false, features = ["system"] }
 tempfile = "3"
 tokio = { version = "1", features = ["sync", "time"] }
 uuid = { version = "1", features = ["v4"] }
+zeroize = "1"
 
 [target.'cfg(unix)'.dependencies]
 dirs = "6"
@@ -29,6 +30,13 @@ dirs = "6"
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 rustix = { version = "1", features = ["fs"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6.3", features = ["apple-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3.6.3", features = ["sync-secret-service", "crypto-rust", "vendored"] }
+
 [target.'cfg(windows)'.dependencies]
+keyring = { version = "3.6.3", features = ["windows-native"] }
 winreg = "0.55"
 windows = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_Com", "Win32_UI_Shell"] }

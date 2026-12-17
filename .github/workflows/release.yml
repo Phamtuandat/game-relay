@@ -1,0 +1,56 @@
+name: Publish Game Relay
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+permissions:
+  contents: read
+jobs:
+  windows:
+    uses: ./.github/workflows/windows-package.yml
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+          cache: npm
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
+        with:
+          dotnet-version: '10.0.x'
+      - run: |
+          version=$(node -p "require('./package.json').version")
+          test "$GITHUB_REF_NAME" = "v$version"
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          npm ci
+          npm test
+          cargo test --locked --manifest-path src-tauri/Cargo.toml
+          APPLE_SIGNING_IDENTITY=- npm run tauri build -- --ci --target universal-apple-darwin --bundles app,dmg
+          cp src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg "$RUNNER_TEMP/GameRelay_${version}_macOS_Universal.dmg"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: game-relay-macos
+          path: ${{ runner.temp }}/GameRelay_*_macOS_Universal.dmg
+          if-no-files-found: error
+  publish:
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" -n game-relay-macos -n game-relay-windows-x64
+          version=${GITHUB_REF_NAME#v}
+          mac="game-relay-macos/GameRelay_${version}_macOS_Universal.dmg"
+          win="game-relay-windows-x64/GameRelay_${version}_Windows_x64-setup.exe"
+          sha256sum "$mac" "$win"
+          gh release create "$GITHUB_REF_NAME" "$mac" "$win" --verify-tag --title "Game Relay $GITHUB_REF_NAME" --generate-notes --notes "macOS Universal is ad hoc signed and unnotarized. The Windows x64 installer is unsigned."

@@ -1,3 +1,4 @@
+// Game Relay is unofficial. Authorized use only. No piracy or DRM circumvention. See DISCLAIMER.md.
 #[cfg(unix)]
 use crate::vdf;
 #[cfg(unix)]
@@ -189,6 +190,48 @@ fn is_live(process: &Process) -> bool {
         process.status(),
         ProcessStatus::Zombie | ProcessStatus::Dead
     )
+}
+
+pub(crate) fn process_in_directory(directory: &Path) -> bool {
+    let directory = dunce::canonicalize(directory).unwrap_or_else(|_| directory.to_owned());
+    processes(ProcessRefreshKind::nothing().with_exe(UpdateKind::Always))
+        .processes()
+        .values()
+        .any(|process| {
+            is_live(process)
+                && process
+                    .exe()
+                    .and_then(|path| dunce::canonicalize(path).ok())
+                    .is_some_and(|path| path.starts_with(&directory))
+        })
+}
+
+pub(crate) fn process_named(name: &str) -> bool {
+    processes(ProcessRefreshKind::nothing().with_exe(UpdateKind::Always))
+        .processes()
+        .values()
+        .any(|process| {
+            is_live(process)
+                && (process.name().eq_ignore_ascii_case(name)
+                    || process
+                        .exe()
+                        .and_then(Path::file_name)
+                        .is_some_and(|file| file.eq_ignore_ascii_case(name)))
+        })
+}
+
+pub(crate) fn process_executable(executable: &Path) -> bool {
+    processes(ProcessRefreshKind::nothing().with_exe(UpdateKind::Always))
+        .processes()
+        .values()
+        .any(|process| {
+            is_live(process)
+                && process
+                    .exe()
+                    .and_then(|path| dunce::canonicalize(path).ok())
+                    .as_deref()
+                    == Some(executable)
+        })
 }
 
 fn process_name(process: &Process) -> Cow<'_, str> {

@@ -1,4 +1,4 @@
-use crate::vdf::atomic_write;
+use crate::{launch_engine, vdf::atomic_write};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -84,6 +84,8 @@ pub(crate) struct RestoreTarget {
     token: Uuid,
     #[serde(skip)]
     snapshot: Uuid,
+    #[serde(skip)]
+    silent_app_id: Option<u32>,
     path: PathBuf,
     exists: bool,
 }
@@ -535,12 +537,35 @@ fn entry_kind(path: &Path, metadata: &Metadata) -> io::Result<SaveKind> {
     )))
 }
 
-fn require_kind(path: &Path, expected: SaveKind) -> io::Result<()> {
+pub(crate) fn require_kind(path: &Path, expected: SaveKind) -> io::Result<()> {
     if entry_kind(path, &fs::symlink_metadata(path)?)? != expected {
         return Err(io::Error::other(format!(
             "{} has the wrong file type.",
             path.display()
         )));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_plain_tree(path: &Path) -> io::Result<()> {
+    if entry_kind(path, &fs::symlink_metadata(path)?)? == SaveKind::Folder {
+        for entry in fs::read_dir(path)? {
+            validate_plain_tree(&entry?.path())?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_silent_restore(path: &Path, app_data: &Path) -> io::Result<()> {
+    let journal = match fs::read(app_data.join(RESTORE_JOURNAL)) {
+        Ok(bytes) => serde_json::from_slice::<RestoreJournal>(&bytes)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if overlaps(path, &journal.target) {
+        return Err(io::Error::other(
+            "Open Save Vault to finish recovering the Silent saves.",
+        ));
     }
     Ok(())
 }
@@ -780,15 +805,33 @@ pub(crate) async fn backup_save(
     app: AppHandle,
     profile: String,
     kind: SaveKind,
+    silent_app_id: Option<u32>,
 ) -> Result<Option<SnapshotInfo>, String> {
     access(app, move |app, app_data, _| {
+        let vault = Vault::open(app_data)?;
+        if let Some(app_id) = silent_app_id {
+            let state = app.state::<crate::State>();
+            let _launch = state
+                .launch
+                .try_lock()
+                .map_err(|_| io::Error::other("A game is loading."))?;
+            recover_restore(app_data)?;
+            let source = silent_save_path(app, &vault, app_data, app_id)?;
+            return vault
+                .backup(
+                    &source,
+                    launch_engine::SILENT_SAVE_PROFILE.into(),
+                    SaveKind::Folder,
+                    None,
+                )
+                .map(Some);
+        }
         let profile = profile.trim();
         if !valid_profile(profile) {
             return Err(io::Error::other(
                 "Enter a profile name between 1 and 160 characters.",
             ));
         }
-        let vault = Vault::open(app_data)?;
         let source = match kind {
             SaveKind::File => picker(app, "Choose a game save file").blocking_pick_file(),
             SaveKind::Folder => picker(app, "Choose a game save folder").blocking_pick_folder(),
@@ -808,11 +851,30 @@ pub(crate) async fn backup_save(
 pub(crate) async fn choose_restore_target(
     app: AppHandle,
     snapshot_id: Uuid,
+    silent_app_id: Option<u32>,
 ) -> Result<Option<RestoreTarget>, String> {
     access(app, move |app, app_data, pending| {
         *pending = None;
         let vault = Vault::open(app_data)?;
         let info = vault.manifest(snapshot_id)?.info;
+        if let Some(app_id) = silent_app_id {
+            let state = app.state::<crate::State>();
+            let _launch = state
+                .launch
+                .try_lock()
+                .map_err(|_| io::Error::other("A game is loading."))?;
+            recover_restore(app_data)?;
+            validate_silent_backup(&info)?;
+            let target = RestoreTarget {
+                token: Uuid::new_v4(),
+                snapshot: snapshot_id,
+                silent_app_id: Some(app_id),
+                path: silent_save_path(app, &vault, app_data, app_id)?,
+                exists: true,
+            };
+            *pending = Some(target.clone());
+            return Ok(Some(target));
+        }
         let destination = match info.kind {
             SaveKind::File => picker(app, "Choose where to restore the save file")
                 .set_file_name(
@@ -840,6 +902,7 @@ pub(crate) async fn choose_restore_target(
         let target = RestoreTarget {
             token: Uuid::new_v4(),
             snapshot: snapshot_id,
+            silent_app_id: None,
             path,
             exists,
         };
@@ -858,6 +921,21 @@ pub(crate) async fn restore_save(app: AppHandle, token: Uuid) -> Result<(), Stri
             .ok_or_else(|| io::Error::other("Choose the restore location again."))?;
         let vault = Vault::open(app_data)?;
         let manifest = vault.manifest(target.snapshot)?;
+        if let Some(app_id) = target.silent_app_id {
+            let state = app.state::<crate::State>();
+            let _launch = state
+                .launch
+                .try_lock()
+                .map_err(|_| io::Error::other("A game is loading."))?;
+            recover_restore(app_data)?;
+            validate_silent_backup(&manifest.info)?;
+            if silent_save_path(app, &vault, app_data, app_id)? != target.path {
+                return Err(io::Error::other(
+                    "The Silent save location changed. Choose it again.",
+                ));
+            }
+            return vault.restore(app_data, &manifest, &target);
+        }
         let (path, present) = save_path(
             app,
             &vault,
@@ -876,6 +954,30 @@ pub(crate) async fn restore_save(app: AppHandle, token: Uuid) -> Result<(), Stri
     .await
 }
 
+fn validate_silent_backup(info: &SnapshotInfo) -> io::Result<()> {
+    if info.kind != SaveKind::Folder || info.profile != launch_engine::SILENT_SAVE_PROFILE {
+        return Err(io::Error::other(
+            "Choose a folder backup for the OpenTTD Silent profile.",
+        ));
+    }
+    Ok(())
+}
+
+fn silent_save_path(
+    app: &AppHandle,
+    vault: &Vault,
+    data: &Path,
+    app_id: u32,
+) -> io::Result<PathBuf> {
+    let path = launch_engine::silent_vault_path(app, data, app_id)?;
+    if overlaps(&path, &vault.root) {
+        return Err(io::Error::other(
+            "Choose a vault outside the Silent save folder.",
+        ));
+    }
+    Ok(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -887,6 +989,7 @@ mod tests {
             &RestoreTarget {
                 token: Uuid::new_v4(),
                 snapshot: snapshot.id,
+                silent_app_id: None,
                 path: path.to_owned(),
                 exists: exists(path)?,
             },

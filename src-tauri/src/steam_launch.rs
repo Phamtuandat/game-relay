@@ -1,7 +1,9 @@
+// Game Relay is unofficial. Authorized use only. No piracy or DRM circumvention. See DISCLAIMER.md.
 use crate::{
+    launch_engine::{LaunchResult, Mode},
     library::{self, AppManifest, Cache, Download},
     platform::{StartupPreference, Steam},
-    vdf, LaunchResult,
+    vdf,
 };
 use serde::Serialize;
 use std::{
@@ -61,66 +63,28 @@ pub fn run(
     let accounts = library::saved_accounts(steam)
         .map_err(|error| format!("Could not read Steam’s saved accounts. {error}"))?;
     let current = library::current_account(&status, &accounts);
-    let game = library::collect_games(steam, &accounts, cache)
+    let game = library::collect_games(Some(steam), &accounts, cache)
         .into_iter()
         .find(|game| game.app_id == Some(app_id))
         .ok_or("This game is no longer in the library. Refresh and try again.")?;
     let target = library::choose_account(&game, &accounts, current).ok_or(
         "Assign this game to a saved Steam account in Library settings, or sign in to Steam first.",
     )?;
-    let watcher_state = app.state::<State>();
-    if let Ok(mut watchers) = watcher_state.0.lock() {
-        watchers.retain(|_, registration| matches!(registration.purpose, Watch::Download));
-    }
     progress(1);
 
-    if current.is_none_or(|active| active.id != target.id) {
-        if !target.remembered {
-            return Err(format!(
-                "Sign in to {} in Steam and select Remember me, then try again.",
-                target.name
-            ));
-        }
-        if status.running {
-            if game_is_running(steam) {
-                return Err(
-                    "Close the game already running in Steam before switching accounts.".into(),
-                );
-            }
+    with_account(
+        current,
+        target,
+        status.running,
+        || play_pending(app) || game_is_running(steam),
+        |running| switch_account(app, steam, target, running, &progress),
+        || {
+            progress(3);
             steam
-                .stop()
-                .map_err(|error| format!("Could not close Steam. {error}"))?;
-        }
-        wait_for_shutdown(steam)?;
-        let (preference, previous) = set_next_account(steam, target)?;
-        progress(2);
-        if let Err(error) = steam.start(true) {
-            let status = steam.status();
-            if !status.running && !status.helpers_running {
-                let registry = preference.restore();
-                let login = vdf::atomic_write(&steam.login_file(), previous.as_bytes());
-                if let Err(restore_error) = registry.and(login) {
-                    return Err(format!("Steam couldn’t start ({error}). Steam’s previous sign-in selection couldn’t be fully restored ({restore_error})."));
-                }
-            }
-            return Err(format!("Steam couldn’t start. {error}"));
-        }
-        if !wait_for_sign_in(steam, target) {
-            let prompt = if steam.foreground().is_ok() {
-                "Steam was opened so you can complete sign-in or Steam Guard."
-            } else {
-                "Open Steam to complete sign-in or Steam Guard."
-            };
-            return Err(format!(
-                "Steam hasn’t confirmed the sign-in for {}. {prompt}",
-                target.name
-            ));
-        }
-    }
-    progress(3);
-    steam
-        .open_game(app_id, game.installed)
-        .map_err(|error| format!("Steam couldn’t open {}. {error}", game.name))?;
+                .open_game(app_id, game.installed)
+                .map_err(|error| format!("Steam couldn’t open {}. {error}", game.name))
+        },
+    )?;
     watch(
         app,
         steam.clone(),
@@ -134,6 +98,91 @@ pub fn run(
     Ok(LaunchResult {
         account_id: Some(target.id.clone()),
         installed: game.installed,
+        mode: Some(Mode::NativeSteam),
+    })
+}
+
+fn with_account(
+    current: Option<&library::SavedAccount>,
+    target: &library::SavedAccount,
+    client_running: bool,
+    game_running: impl FnOnce() -> bool,
+    switch: impl FnOnce(bool) -> Result<(), String>,
+    open: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    if current.is_none_or(|active| active.id != target.id) {
+        if !target.remembered {
+            return Err(format!(
+                "Sign in to {} in Steam and select Remember me, then try again.",
+                target.name
+            ));
+        }
+        if client_running && game_running() {
+            return Err(
+                "Close the game already running in Steam before switching accounts.".into(),
+            );
+        }
+        switch(client_running)?;
+    }
+    open()
+}
+
+fn switch_account(
+    app: &AppHandle,
+    steam: &Steam,
+    target: &library::SavedAccount,
+    client_running: bool,
+    progress: impl Fn(u8),
+) -> Result<(), String> {
+    if client_running {
+        steam
+            .stop()
+            .map_err(|error| format!("Could not close Steam. {error}"))?;
+    }
+    wait_for_shutdown(steam)?;
+    if let Ok(mut watchers) = app.state::<State>().0.lock() {
+        watchers.retain(|_, registration| matches!(registration.purpose, Watch::Download));
+    }
+    let (preference, previous) = set_next_account(steam, target)?;
+    progress(2);
+    if let Err(error) = steam.start(true) {
+        let status = steam.status();
+        if !status.running && !status.helpers_running {
+            let registry = preference.restore();
+            let login = vdf::atomic_write(&steam.login_file(), previous.as_bytes());
+            if let Err(restore_error) = registry.and(login) {
+                return Err(format!("Steam couldn’t start ({error}). Steam’s previous sign-in selection couldn’t be fully restored ({restore_error})."));
+            }
+        }
+        return Err(format!("Steam couldn’t start. {error}"));
+    }
+    if !wait_for_sign_in(steam, target) {
+        let prompt = if steam.foreground().is_ok() {
+            "Steam was opened so you can complete sign-in or Steam Guard."
+        } else {
+            "Open Steam to complete sign-in or Steam Guard."
+        };
+        return Err(format!(
+            "Steam hasn’t confirmed the sign-in for {}. {prompt}",
+            target.name
+        ));
+    }
+    Ok(())
+}
+
+pub fn pending(app: &AppHandle, app_id: u32) -> bool {
+    app.state::<State>().0.lock().map_or(true, |watchers| {
+        watchers
+            .get(&app_id)
+            .is_some_and(|entry| matches!(entry.purpose, Watch::Play | Watch::Install))
+    })
+}
+
+fn play_pending(app: &AppHandle) -> bool {
+    app.state::<State>().0.lock().map_or(true, |watchers| {
+        watchers
+            .values()
+            .any(|entry| matches!(entry.purpose, Watch::Play))
     })
 }
 
@@ -424,6 +473,80 @@ fn set_next_account(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn remembered_account(id: &str) -> library::SavedAccount {
+        library::SavedAccount {
+            id: id.into(),
+            local_id: 1,
+            username: id.into(),
+            name: id.into(),
+            remembered: true,
+            timestamp: 0,
+        }
+    }
+
+    #[test]
+    fn native_switches_from_the_running_account_before_opening() {
+        use std::cell::Cell;
+        let active = remembered_account("active");
+        let owner = remembered_account("owner");
+        let signed_in = Cell::new(false);
+        with_account(
+            Some(&active),
+            &owner,
+            true,
+            || false,
+            |running| {
+                assert!(running);
+                signed_in.set(true);
+                Ok(())
+            },
+            || {
+                assert!(signed_in.get());
+                Ok(())
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn native_preserves_an_active_game_and_uses_the_matching_account() {
+        let active = remembered_account("active");
+        let owner = remembered_account("owner");
+        let refused = with_account(
+            Some(&active),
+            &owner,
+            true,
+            || true,
+            |_| panic!("An active game must block the switch"),
+            || panic!("Steam must not open the requested game on the wrong account"),
+        );
+        assert!(refused.is_err());
+        with_account(
+            Some(&active),
+            &active,
+            true,
+            || panic!("The active account can launch directly"),
+            |_| panic!("A matching account does not need a switch"),
+            || Ok(()),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn native_does_not_open_the_game_when_sign_in_fails() {
+        let active = remembered_account("active");
+        let owner = remembered_account("owner");
+        let result = with_account(
+            Some(&active),
+            &owner,
+            true,
+            || false,
+            |_| Err("Steam Guard needs attention.".into()),
+            || panic!("Wait for a confirmed account before launching or installing"),
+        );
+        assert_eq!(result.unwrap_err(), "Steam Guard needs attention.");
+    }
 
     #[test]
     fn gives_the_game_a_full_launch_window_after_an_update() {

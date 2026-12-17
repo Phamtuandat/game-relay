@@ -1,0 +1,7 @@
+{
+  "bundle": {
+    "resources": {
+      "auth-bin/windows/": "auth-bin/"
+    }
+  }
+}
