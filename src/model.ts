@@ -184,12 +184,13 @@ export const libraryApi = {
   sync: (accountId: string, apiKey: string) => invoke<number>('sync_library', { accountId, apiKey }),
   import: (accountId: string, input: string) => invoke<number>('import_games', { accountId, input }),
   openSteam: () => invoke<void>('open_steam'),
-  openPage: (page: 'download' | 'api-key' | 'openttd') => {
+  openPage: (page: 'download' | 'api-key' | 'openttd' | 'support') => {
     if (desktop) return invoke<void>('open_steam_page', { page });
     const urls = {
       download: 'https://store.steampowered.com/about/',
       'api-key': 'https://steamcommunity.com/dev/apikey',
       openttd: 'https://github.com/OpenTTD/OpenTTD/releases/tag/15.3',
+      support: 'https://gamerelay.taskhub.io.vn/support.html',
     };
     window.open(urls[page], '_blank', 'noopener,noreferrer');
     return Promise.resolve();

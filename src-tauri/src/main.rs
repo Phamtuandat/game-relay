@@ -198,6 +198,7 @@ fn open_steam_page(app: AppHandle, page: &str) -> Result<(), String> {
         "api-key" => "https://steamcommunity.com/dev/apikey",
         "download" => "https://store.steampowered.com/about/",
         "openttd" => "https://github.com/OpenTTD/OpenTTD/releases/tag/15.3",
+        "support" => "https://gamerelay.taskhub.io.vn/support.html",
         _ => return Err("Unknown download or help page.".into()),
     };
     app.opener()

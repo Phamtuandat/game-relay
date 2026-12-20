@@ -1,8 +1,9 @@
 import { type ReactNode, useState } from 'react';
-import { FileText } from 'lucide-react';
+import { ArrowUpRight, FileText } from 'lucide-react';
 import markdown from '../DISCLAIMER.md?raw';
 import { acceptDisclaimer, hasAccepted } from './acceptance';
 import { Modal } from './Modal';
+import { errorText, libraryApi } from './model';
 
 const version = markdown.trim().replace(/\r\n/g, '\n');
 const [heading, ...paragraphs] = version.split('\n\n');
@@ -36,10 +37,23 @@ export function DisclaimerGate({ children }: { children: ReactNode }) {
 
 export function About() {
   const [open, setOpen] = useState(false);
+  const [supportError, setSupportError] = useState<string>();
   const close = () => setOpen(false);
+
+  async function openSupport() {
+    setSupportError(undefined);
+    try {
+      await libraryApi.openPage('support');
+    } catch (error) {
+      setSupportError(errorText(error));
+    }
+  }
+
   return <details className="settings-about">
     <summary>About</summary>
     <button className="text-button" onClick={() => setOpen(true)}>{title}</button>
+    <button className="text-button" onClick={() => void openSupport()}>Support development <ArrowUpRight size={14} /></button>
+    {supportError && <p className="settings-message error" role="alert">{supportError}</p>}
     {open && <DisclaimerDialog close={close}>
       <div className="modal-actions">
         <button className="button secondary" onClick={close}>Close</button>

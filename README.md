@@ -6,6 +6,8 @@ Game Relay is a Tauri 2 desktop launcher for macOS 12.3 or later and Windows x64
 
 [Download Game Relay](https://github.com/Phamtuandat/game-relay/releases/latest)
 
+Optional contributions help maintain the project. [Support Game Relay](https://gamerelay.taskhub.io.vn/support.html)
+
 ![Game Relay on Windows with the unified library and Steam account filters](docs/images/game-relay-windows.png)
 
 *Game Relay v0.2.0 on Windows 11 with anonymized Steam profile labels.*
