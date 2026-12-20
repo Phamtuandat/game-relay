@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod app_update;
 mod artwork;
 mod clients;
 mod downloads;
@@ -249,7 +250,9 @@ fn main() {
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(State::default())
+        .manage(app_update::State::default())
         .manage(artwork::State::default())
         .manage(steam_launch::State::default())
         .manage(steam_auth::State::default())
@@ -266,6 +269,8 @@ fn main() {
             import_games,
             open_steam,
             open_steam_page,
+            app_update::check_app_update,
+            app_update::install_app_update,
             launch_game,
             steam_auth::begin_steam_auth,
             steam_auth::steam_auth_progress,

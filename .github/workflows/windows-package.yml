@@ -2,7 +2,21 @@ name: Windows package
 
 on:
   workflow_dispatch:
+    inputs:
+      signed_updates:
+        description: Build and sign the standalone updater artifact
+        type: boolean
+        default: false
   workflow_call:
+    inputs:
+      signed_updates:
+        type: boolean
+        default: false
+    secrets:
+      TAURI_SIGNING_PRIVATE_KEY:
+        required: false
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD:
+        required: false
 
 permissions:
   contents: read
@@ -31,7 +45,14 @@ jobs:
       - run: dotnet run --project steam-auth/tests/GameRelay.SteamAuth.Tests.csproj --configuration Release
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
       - name: Build the Windows x64 installer
+        if: ${{ !inputs.signed_updates }}
         run: npm run tauri build -- --ci --target x86_64-pc-windows-msvc --bundles nsis
+      - name: Build the Windows x64 installer and updater signature
+        if: inputs.signed_updates
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: npm run tauri build -- --ci --target x86_64-pc-windows-msvc --bundles nsis --config src-tauri/tauri.release.conf.json
       - name: Collect the installer
         shell: pwsh
         run: |
@@ -40,9 +61,12 @@ jobs:
           if ($installers.Count -ne 1) { throw 'Expected one NSIS setup executable.' }
           $path = Join-Path $env:RUNNER_TEMP "GameRelay_${version}_Windows_x64-setup.exe"
           Copy-Item $installers[0].FullName $path
+          if ('${{ inputs.signed_updates }}' -eq 'true') {
+            Copy-Item -LiteralPath "$($installers[0].FullName).sig" -Destination "$path.sig"
+          }
           Get-FileHash -Algorithm SHA256 $path
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: game-relay-windows-x64
-          path: ${{ runner.temp }}/GameRelay_*_Windows_x64-setup.exe
+          path: ${{ runner.temp }}/GameRelay_*_Windows_x64-setup.exe*
           if-no-files-found: error

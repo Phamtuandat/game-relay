@@ -30,6 +30,12 @@ pub enum Mode {
 #[derive(Default)]
 pub struct Sessions(Mutex<BTreeSet<u32>>);
 
+impl Sessions {
+    pub(crate) fn is_active(&self) -> bool {
+        self.0.lock().map_or(true, |sessions| !sessions.is_empty())
+    }
+}
+
 #[derive(Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Preference {

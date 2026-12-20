@@ -7,6 +7,11 @@ permissions:
 jobs:
   windows:
     uses: ./.github/workflows/windows-package.yml
+    with:
+      signed_updates: true
+    secrets:
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
   macos:
     runs-on: macos-15
     timeout-minutes: 45
@@ -30,12 +35,25 @@ jobs:
           npm ci
           npm test
           cargo test --locked --manifest-path src-tauri/Cargo.toml
-          APPLE_SIGNING_IDENTITY=- npm run tauri build -- --ci --target universal-apple-darwin --bundles app,dmg
+      - name: Build the macOS installer and signed updater archive
+        env:
+          APPLE_SIGNING_IDENTITY: '-'
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          npm run tauri build -- --ci --target universal-apple-darwin --bundles app,dmg --config src-tauri/tauri.release.conf.json
+          version=$(node -p "require('./package.json').version")
+          bundle=src-tauri/target/universal-apple-darwin/release/bundle
+          update="$RUNNER_TEMP/GameRelay_${version}_macOS_Universal.app.tar.gz"
           cp src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg "$RUNNER_TEMP/GameRelay_${version}_macOS_Universal.dmg"
+          cp "$bundle/macos/Game Relay.app.tar.gz" "$update"
+          cp "$bundle/macos/Game Relay.app.tar.gz.sig" "$update.sig"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: game-relay-macos
-          path: ${{ runner.temp }}/GameRelay_*_macOS_Universal.dmg
+          path: |
+            ${{ runner.temp }}/GameRelay_*_macOS_Universal.dmg
+            ${{ runner.temp }}/GameRelay_*_macOS_Universal.app.tar.gz*
           if-no-files-found: error
   publish:
     needs: [windows, macos]
@@ -44,6 +62,9 @@ jobs:
       actions: read
       contents: write
     steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
       - env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -51,6 +72,10 @@ jobs:
           gh run download "$GITHUB_RUN_ID" -n game-relay-macos -n game-relay-windows-x64
           version=${GITHUB_REF_NAME#v}
           mac="game-relay-macos/GameRelay_${version}_macOS_Universal.dmg"
+          mac_update="game-relay-macos/GameRelay_${version}_macOS_Universal.app.tar.gz"
           win="game-relay-windows-x64/GameRelay_${version}_Windows_x64-setup.exe"
-          sha256sum "$mac" "$win"
-          gh release create "$GITHUB_REF_NAME" "$mac" "$win" --verify-tag --title "Game Relay $GITHUB_REF_NAME" --generate-notes --notes "macOS Universal is ad hoc signed and unnotarized. The Windows x64 installer is unsigned."
+          node scripts/build-update-manifest.mjs "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" "$win" "$mac_update"
+          sha256sum "$mac" "$mac_update" "$win" latest.json
+          gh release create "$GITHUB_REF_NAME" "$mac" "$mac_update" "$mac_update.sig" "$win" "$win.sig" latest.json \
+            --verify-tag --title "Game Relay $GITHUB_REF_NAME" --generate-notes \
+            --notes "Updater signatures are included. macOS is ad hoc signed and unnotarized. The Windows installer does not carry an Authenticode signature."

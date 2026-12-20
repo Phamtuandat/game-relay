@@ -17,6 +17,7 @@ import {
 } from './model';
 import brandIcon from '../src-tauri/icons/128x128.png';
 import { DisclaimerGate, About } from './Disclaimer';
+import { AppUpdate } from './AppUpdate';
 import { Modal } from './Modal';
 import { SaveVault } from './SaveVault';
 import { LaunchOptions } from './LaunchOptions';
@@ -498,6 +499,7 @@ function App() {
         <button className="icon-button mobile-menu" onClick={() => setMobileNav(!mobileNav)} aria-label="Open navigation"><Menu size={20} /></button>
         <div className="breadcrumbs"><span>Library</span><span className="crumb-slash">/</span><strong>{section}</strong></div>
         <div className="top-actions">
+          {desktop && !demo && <AppUpdate />}
           <label className="search-box"><Search size={17} /><input ref={search} value={query} onChange={event => setQuery(event.target.value)} onKeyDown={event => { if (event.key === 'Escape') setQuery(''); }} placeholder="Search games…" aria-label="Search games" />
             {query ? <button className="tiny-button" aria-label="Clear search" onClick={() => { setQuery(''); search.current?.focus(); }}><X size={15} /></button> : <kbd>{navigator.platform.toLowerCase().includes('mac') ? '⌘' : 'Ctrl'} K</kbd>}
           </label>

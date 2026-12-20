@@ -9,6 +9,15 @@
     "beforeBuildCommand": "npm run build && npm run build:steam-auth",
     "frontendDist": "../dist"
   },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDE1QzQwODBGOUFDOTBBN0EKUldSNkNzbWFEd2pFRmNJQVJnQm9BZUJyVTdYcEZ3SDVTNXVpbEt0V2c5UHlUTkVianB2cS8yZ1cK",
+      "endpoints": [
+        "https://github.com/Phamtuandat/game-relay/releases/latest/download/latest.json"
+      ],
+      "requireSignedVersion": true
+    }
+  },
   "app": {
     "windows": [
       { "label": "main", "title": "Game Relay", "width": 1280, "height": 900, "minWidth": 760, "minHeight": 600, "center": true, "backgroundColor": "#15171c" }

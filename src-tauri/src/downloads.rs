@@ -110,6 +110,14 @@ struct Runtime {
 #[derive(Default)]
 pub(crate) struct State(Mutex<Runtime>);
 
+impl State {
+    pub(crate) fn is_busy(&self) -> bool {
+        self.0
+            .lock()
+            .map_or(true, |runtime| !runtime.jobs.is_empty())
+    }
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Status {

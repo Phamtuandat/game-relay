@@ -69,3 +69,48 @@ test('unavailable storage keeps features locked and reports the error', async t 
   await dialog.getByRole('alert').waitFor();
   assert.equal(await app.count(), 0);
 });
+
+for (const kind of ['available', 'managed']) {
+  test(`app update controls respect the ${kind} channel response`, async t => {
+    const { page, accept } = await launch(t, () => {
+      window.isTauri = true;
+      window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
+      window.__TAURI_INTERNALS__ = {
+        transformCallback: () => 1,
+        invoke: async (command, args) => {
+          switch (command) {
+            case 'library_snapshot': return {
+              steamFound: false, steamRunning: false, currentAccountId: null,
+              accounts: [], clients: [], games: [], notice: null,
+            };
+            case 'check_app_update':
+              window.updateChecked = true;
+              return window.packageManaged ? { kind: 'managed' } : { kind: 'available', version: '1.2.3' };
+            case 'install_app_update': window.installRequested = args.version; return;
+            case 'plugin:event|listen': return 1;
+            case 'plugin:event|unlisten': return;
+            default: throw new Error(`Unexpected command ${command}`);
+          }
+        },
+      };
+    });
+    await page.evaluate(managed => { window.packageManaged = managed; }, kind === 'managed');
+    await accept();
+    await page.waitForFunction(() => window.updateChecked);
+    const notice = page.getByRole('button', { name: 'App update available' });
+    assert.equal(await page.evaluate(() => window.installRequested), undefined);
+    if (kind === 'managed') {
+      assert.equal(await notice.count(), 0);
+      assert.equal(await page.getByRole('button', { name: 'Check for app updates' }).count(), 0);
+      return;
+    }
+    await notice.click();
+    const dialog = page.getByRole('dialog', { name: 'Game Relay update' });
+    await dialog.getByRole('heading', { name: 'Game Relay 1.2.3 is available' }).waitFor();
+    await dialog.getByRole('button', { name: 'Later' }).click();
+    assert.equal(await page.evaluate(() => window.installRequested), undefined);
+    await notice.click();
+    await dialog.getByRole('button', { name: 'Install update' }).click();
+    await page.waitForFunction(() => window.installRequested === '1.2.3');
+  });
+}

@@ -36,6 +36,10 @@ Review and accept the [Legal Disclaimer](DISCLAIMER.md) before using Game Relay 
 
 Game Relay retains Relay’s existing Steam library cache when you upgrade.
 
+### App updates
+
+Microsoft Store manages updates for Store installations. After installing a direct-download release with updater support, Game Relay checks for a new version when it opens. Select **Update → Install update** when you are ready for Game Relay to close and install the signed release. Earlier direct-download builds need one manual upgrade first.
+
 ### Game Relay Steam accounts
 
 Game Relay uses a separate SteamKit2 connection for each account action. It restores the session from Windows Credential Manager, macOS Keychain, or the Linux desktop’s Secret Service on demand when you sync. Steam issues replacement refresh tokens when permitted. If the session expires or Steam revokes it, reconnect the account. **Remove account** clears the Game Relay credential and its authenticated library cache. You can manage server-side authorizations in the Steam Mobile app.
@@ -101,6 +105,8 @@ npm run tauri build -- --bundles nsis
 ```
 
 Tauri writes packages under `src-tauri/target`, in the relevant `release/bundle` directory. Apply macOS signing and notarization or Windows code signing before distributing a public release.
+
+The tagged release workflow uses `src-tauri/tauri.release.conf.json` to generate signed standalone updater artifacts and publishes them with `latest.json`. GitHub Actions uses `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` as secrets. Retain a protected backup of the private key and its password because installed clients trust its corresponding public key. The regular local build and MSIX workflow do not need these secrets.
 
 ### Custom install locations
 
