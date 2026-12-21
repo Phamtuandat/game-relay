@@ -51,26 +51,20 @@ Add-AppxPackage -Path "$package"
   -DisplayName '<Reserved app display name>' -PackageVersion '1.0.0.0'
 ```
 
-## Publish updates from GitHub Actions
+## Build a Store update with GitHub Actions
 
-Complete the first Microsoft Store publication of Game Relay in Partner Center. For later versions, the **Microsoft Store** workflow runs Windows tests, builds the x64 MSIX, and checks its identity and checksum. When **Submit to Partner Center and publish after Microsoft certification** is selected, it uploads the package and submits it for certification. Partner Center publishes the update when certification succeeds. [Microsoft Store submission API](https://learn.microsoft.com/en-us/windows/uwp/monetize/manage-app-submissions)
+The **Microsoft Store** workflow builds the Game Relay x64 MSIX, runs the Windows tests, and verifies the package identity, version, and SHA-256 checksum.
 
-### Connect Partner Center once
+1. Open [**Actions → Microsoft Store**](https://github.com/Phamtuandat/game-relay/actions/workflows/microsoft-store.yml) and select **Run workflow** on `main`.
+2. Enter a four-part package version higher than the version currently on the Store. Keep the fourth component at zero.
+3. When the run passes, download **game-relay-windows-x64-msix** from **Artifacts**. Extract it to get the `.msix` file and `SHA256SUMS.txt`.
+4. In Partner Center, open **Game Relay → Start update → Packages**. Upload the `.msix` and submit the update for certification. [Microsoft Store update instructions](https://learn.microsoft.com/en-us/windows/apps/publish/publish-your-app/msix/publish-update-to-your-app-on-store)
 
-1. In Partner Center, associate a Microsoft Entra application with your developer account and assign it the **Manager** role for Store submissions. Generate a client secret and copy the **value** along with the tenant ID and application (client) ID. [Microsoft Entra setup for Store submissions](https://learn.microsoft.com/en-us/windows/uwp/monetize/create-and-manage-submissions-using-windows-store-services)
-2. Open the [`microsoft-store` GitHub environment](https://github.com/Phamtuandat/game-relay/settings/environments). Add `STORE_TENANT_ID`, `STORE_CLIENT_ID`, and `STORE_CLIENT_SECRET` as environment secrets. Only `main` can deploy through this environment.
-3. In the same environment, add `STORE_PRODUCT_ID` as an environment variable. Use the **Store ID** from **Game Relay → Product management → Product identity** in Partner Center. The build already uses the registered package identity `PhamTuanDat.GameRelay`.
-
-### Run a Store update
-
-Open **Actions → Microsoft Store → Run workflow**, select `main`, and enter a four-part version higher than the current x64 Store package. Keep the last component at zero. Select **Submit to Partner Center and publish after Microsoft certification** to upload and submit. Leave it unchecked to build and verify the MSIX and download it under **Artifacts**.
+To start the same build from the command line:
 
 ```sh
-gh workflow run microsoft-store.yml --ref main \
-  -f package_version=1.0.2.0 -f publish_to_store=true
+gh workflow run microsoft-store.yml --ref main -f package_version=1.0.2.0
 ```
-
-The workflow replaces the published x64 MSIX in a new submission and copies the existing listing, certification notes, pricing, and other packages. If an existing draft or in-progress submission blocks the request, check Partner Center before rerunning. The Actions log records the new submission ID and its status when Partner Center accepts it. Track certification and publication in Partner Center.
 
 ## Compatibility audit
 
