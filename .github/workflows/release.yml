@@ -4,15 +4,64 @@ on:
     tags: ['v[0-9]+.[0-9]+.[0-9]+']
 permissions:
   contents: read
+
+concurrency:
+  group: desktop-release-${{ github.ref }}
+
 jobs:
+  verify:
+    name: Verify release tag and versions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check release commit and versions
+        shell: bash
+        run: |
+          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
+            echo "::error::Tag a commit that is already on main."
+            exit 1
+          fi
+
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Expected a stable release tag in vMAJOR.MINOR.PATCH format."
+            exit 1
+          fi
+
+          version=${GITHUB_REF_NAME#v}
+          cargo_version=$(cargo metadata --locked --no-deps --format-version 1 --manifest-path src-tauri/Cargo.toml \
+            | jq -er '.packages[] | select(.name == "game-relay").version')
+          if ! jq -es --arg version "$version" 'all(.[]; .version == $version)' package.json src-tauri/tauri.conf.json >/dev/null; then
+            echo "::error::package.json and src-tauri/tauri.conf.json must match $GITHUB_REF_NAME."
+            exit 1
+          fi
+          if ! jq -e --arg version "$version" '.version == $version and .packages[""].version == $version' package-lock.json >/dev/null; then
+            echo "::error::package-lock.json must match $GITHUB_REF_NAME."
+            exit 1
+          fi
+          if [[ "$cargo_version" != "$version" ]]; then
+            echo "::error::src-tauri/Cargo.toml must match $GITHUB_REF_NAME."
+            exit 1
+          fi
+
+  test:
+    needs: verify
+    uses: ./.github/workflows/ci.yml
+
   windows:
+    needs: test
     uses: ./.github/workflows/windows-package.yml
     with:
       signed_updates: true
+      run_tests: false
     secrets:
       TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
       TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
   macos:
+    needs: test
     runs-on: macos-15
     timeout-minutes: 45
     steps:
@@ -27,14 +76,10 @@ jobs:
         with:
           dotnet-version: '10.0.x'
       - run: |
-          version=$(node -p "require('./package.json').version")
-          test "$GITHUB_REF_NAME" = "v$version"
           rustup update stable --no-self-update
           rustup default stable
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
           npm ci
-          npm test
-          cargo test --locked --manifest-path src-tauri/Cargo.toml
       - name: Build the macOS installer and signed updater archive
         env:
           APPLE_SIGNING_IDENTITY: '-'
@@ -57,7 +102,8 @@ jobs:
           if-no-files-found: error
   publish:
     needs: [windows, macos]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       actions: read
       contents: write
@@ -69,13 +115,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          gh run download "$GITHUB_RUN_ID" -n game-relay-macos -n game-relay-windows-x64
+          gh run download "$GITHUB_RUN_ID" -n game-relay-macos -D release
+          gh run download "$GITHUB_RUN_ID" -n game-relay-windows-x64 -D release
+          cd release
+
           version=${GITHUB_REF_NAME#v}
-          mac="game-relay-macos/GameRelay_${version}_macOS_Universal.dmg"
-          mac_update="game-relay-macos/GameRelay_${version}_macOS_Universal.app.tar.gz"
-          win="game-relay-windows-x64/GameRelay_${version}_Windows_x64-setup.exe"
-          node scripts/build-update-manifest.mjs "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" "$win" "$mac_update"
-          sha256sum "$mac" "$mac_update" "$win" latest.json
-          gh release create "$GITHUB_REF_NAME" "$mac" "$mac_update" "$mac_update.sig" "$win" "$win.sig" latest.json \
+          mac="GameRelay_${version}_macOS_Universal.dmg"
+          mac_update="GameRelay_${version}_macOS_Universal.app.tar.gz"
+          win="GameRelay_${version}_Windows_x64-setup.exe"
+          test -s "$mac"
+          node ../scripts/build-update-manifest.mjs "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" "$win" "$mac_update"
+          assets=("$mac" "$mac_update" "$mac_update.sig" "$win" "$win.sig" latest.json)
+          sha256sum "${assets[@]}" > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" "${assets[@]}" SHA256SUMS.txt \
             --verify-tag --title "Game Relay $GITHUB_REF_NAME" --generate-notes \
             --notes "Updater signatures are included. macOS is ad hoc signed and unnotarized. The Windows installer does not carry an Authenticode signature."

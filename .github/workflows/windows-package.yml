@@ -12,6 +12,10 @@ on:
       signed_updates:
         type: boolean
         default: false
+      run_tests:
+        description: Run native tests before packaging
+        type: boolean
+        default: true
     secrets:
       TAURI_SIGNING_PRIVATE_KEY:
         required: false
@@ -42,8 +46,12 @@ jobs:
         with:
           dotnet-version: '10.0.x'
       - run: npm ci
-      - run: dotnet run --project steam-auth/tests/GameRelay.SteamAuth.Tests.csproj --configuration Release
-      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - name: Test Steam authentication helper
+        if: github.event_name == 'workflow_dispatch' || inputs.run_tests
+        run: dotnet run --project steam-auth/tests/GameRelay.SteamAuth.Tests.csproj --configuration Release
+      - name: Test Tauri backend
+        if: github.event_name == 'workflow_dispatch' || inputs.run_tests
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
       - name: Build the Windows x64 installer
         if: ${{ !inputs.signed_updates }}
         run: npm run tauri build -- --ci --target x86_64-pc-windows-msvc --bundles nsis

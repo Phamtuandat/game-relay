@@ -108,6 +108,21 @@ Tauri writes packages under `src-tauri/target`, in the relevant `release/bundle`
 
 The tagged release workflow uses `src-tauri/tauri.release.conf.json` to generate signed standalone updater artifacts and publishes them with `latest.json`. GitHub Actions uses `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` as secrets. Retain a protected backup of the private key and its password because installed clients trust its corresponding public key. The regular local build and MSIX workflow do not need these secrets.
 
+### Continuous integration and releases
+
+GitHub Actions runs **Desktop CI** on pull requests targeting `main` and on pushes to `main`. The Windows x64 and macOS jobs build the frontend and run the browser, Tauri, and Steam authentication helper tests. You can also run the workflow manually from the Actions tab.
+
+To publish a release, update the version in `package.json`, `package-lock.json`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, and `src-tauri/Cargo.lock`. Merge the version bump into `main`, then create and push a matching annotated tag, such as `v0.4.1`, on that commit.
+
+```sh
+git switch main
+git pull --ff-only origin main
+git tag -a v0.4.1 -m "Game Relay v0.4.1"
+git push origin refs/tags/v0.4.1
+```
+
+**Publish Game Relay** validates the tag and reruns Desktop CI on the tagged commit. After both platforms pass, it builds the Windows x64 NSIS installer and macOS universal DMG, signs the updater artifacts, and publishes them with `latest.json` and `SHA256SUMS.txt` on GitHub Releases. Use `sha256sum -c SHA256SUMS.txt` on Linux or `shasum -a 256 -c SHA256SUMS.txt` on macOS to verify the downloaded assets.
+
 ### Custom install locations
 
 - Set `RELAY_STEAM_DIR` to the Steam data directory. On macOS, set `RELAY_STEAM_APP` to the absolute path to `Steam.app` when it is outside the standard Applications folders.
