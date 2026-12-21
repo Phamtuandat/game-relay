@@ -53,4 +53,5 @@ jobs:
       - name: Test Steam authentication helper
         run: dotnet run --project steam-auth/tests/GameRelay.SteamAuth.Tests.csproj --configuration Release -p:RestoreLockedMode=true
       - name: Test Tauri backend
-        run: cargo +stable test --locked --manifest-path src-tauri/Cargo.toml
+        # Keep process-spawning and file-lock tests from overlapping.
+        run: cargo +stable test --locked --manifest-path src-tauri/Cargo.toml -- --test-threads=1
