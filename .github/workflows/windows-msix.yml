@@ -1,0 +1,116 @@
+name: Windows MSIX
+
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      store_package:
+        description: Use the Partner Center identity for the unsigned submission artifact
+        type: boolean
+        default: false
+      package_name:
+        description: Partner Center Package/Identity/Name
+        type: string
+      publisher:
+        description: Partner Center Package/Identity/Publisher
+        type: string
+      publisher_display_name:
+        description: Partner Center Package/Properties/PublisherDisplayName
+        type: string
+      display_name:
+        description: Reserved app display name
+        type: string
+      package_version:
+        description: Four-part Store version (for example 1.0.0.0)
+        type: string
+
+  workflow_call:
+    inputs:
+      store_package:
+        description: Use the Partner Center identity for the unsigned submission artifact
+        type: boolean
+        default: false
+      package_name:
+        description: Partner Center Package/Identity/Name
+        type: string
+      publisher:
+        description: Partner Center Package/Identity/Publisher
+        type: string
+      publisher_display_name:
+        description: Partner Center Package/Properties/PublisherDisplayName
+        type: string
+      display_name:
+        description: Reserved app display name
+        type: string
+      package_version:
+        description: Four-part Store version (for example 1.0.0.0)
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  msix:
+    runs-on: windows-2025
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: npm
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
+        with:
+          dotnet-version: '10.0.x'
+      - name: Set up Rust
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add x86_64-pc-windows-msvc
+      - run: npm ci
+      - run: npm run build
+      - run: npm test
+        env:
+          BROWSER_CHANNEL: msedge
+      - run: dotnet run --project steam-auth/tests/GameRelay.SteamAuth.Tests.csproj --configuration Release
+      - run: cargo test --locked --target x86_64-pc-windows-msvc --manifest-path src-tauri/Cargo.toml -- --test-threads=1
+      - name: Build, package and validate the unsigned x64 MSIX
+        env:
+          STORE_PACKAGE: ${{ inputs.store_package }}
+          PACKAGE_NAME: ${{ inputs.package_name }}
+          PACKAGE_PUBLISHER: ${{ inputs.publisher }}
+          PUBLISHER_DISPLAY_NAME: ${{ inputs.publisher_display_name }}
+          PACKAGE_DISPLAY_NAME: ${{ inputs.display_name }}
+          PACKAGE_VERSION: ${{ inputs.package_version }}
+        run: |
+          $output = Join-Path $env:RUNNER_TEMP 'game-relay-msix'
+          $options = @{ OutputDirectory = $output }
+          if ($env:STORE_PACKAGE -eq 'true') {
+            $options += @{
+              Mode = 'Store'; PackageName = $env:PACKAGE_NAME; Publisher = $env:PACKAGE_PUBLISHER
+              PublisherDisplayName = $env:PUBLISHER_DISPLAY_NAME; DisplayName = $env:PACKAGE_DISPLAY_NAME
+              PackageVersion = $env:PACKAGE_VERSION
+            }
+          }
+          ./scripts/build-msix.ps1 @options
+          $package = Get-ChildItem -LiteralPath $output -Filter '*.msix' -File | Select-Object -First 1
+          $hash = (Get-FileHash -LiteralPath $package.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -LiteralPath (Join-Path $output 'SHA256SUMS.txt') -Value "$hash  $($package.Name)" -Encoding Ascii
+      - name: Exercise local development signing
+        if: inputs.store_package != true
+        run: |
+          $certificate = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=Game Relay MSIX CI' `
+            -KeyExportPolicy NonExportable -CertStoreLocation 'Cert:\CurrentUser\My'
+          try {
+            ./scripts/build-msix.ps1 -SkipBuild -Mode Development -Publisher $certificate.Subject `
+              -SigningThumbprint $certificate.Thumbprint -OutputDirectory (Join-Path $env:RUNNER_TEMP 'game-relay-msix-dev')
+          } finally {
+            Remove-Item -LiteralPath "Cert:\CurrentUser\My\$($certificate.Thumbprint)" -DeleteKey
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: game-relay-windows-x64-msix
+          path: ${{ runner.temp }}/game-relay-msix/*
+          if-no-files-found: error

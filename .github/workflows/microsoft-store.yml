@@ -1,0 +1,86 @@
+name: Microsoft Store
+
+on:
+  workflow_dispatch:
+    inputs:
+      package_version:
+        description: Four-part Store version (for example 1.0.2.0)
+        type: string
+        required: true
+      publish_to_store:
+        description: Submit to Partner Center and publish after Microsoft certification
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Build and verify the Windows x64 MSIX
+    uses: ./.github/workflows/windows-msix.yml
+    with:
+      store_package: true
+      package_name: PhamTuanDat.GameRelay
+      publisher: CN=72E6E51F-FB8B-49A4-AF2A-8E227B93497E
+      publisher_display_name: Pham Tuan Dat
+      display_name: Game Relay
+      package_version: ${{ inputs.package_version }}
+
+  verify:
+    name: Verify the Store artifact and submission code
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Test the submission flow against simulated Store responses
+        run: python3 -m unittest discover -s tests -p test_store_update.py
+      - name: Download the Store artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download "$GITHUB_RUN_ID" --name game-relay-windows-x64-msix --dir msix
+      - name: Verify the package identity, version, and checksum
+        env:
+          PACKAGE_VERSION: ${{ inputs.package_version }}
+        run: python3 scripts/publish_store_update.py msix "$PACKAGE_VERSION" --verify-only
+
+  publish:
+    name: Submit to Microsoft Store
+    if: inputs.publish_to_store
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    concurrency:
+      group: microsoft-store-game-relay
+      cancel-in-progress: false
+    environment: microsoft-store
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Download the verified Store artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download "$GITHUB_RUN_ID" --name game-relay-windows-x64-msix --dir msix
+      - name: Upload and submit for certification
+        env:
+          PACKAGE_VERSION: ${{ inputs.package_version }}
+          STORE_PRODUCT_ID: ${{ vars.STORE_PRODUCT_ID }}
+          STORE_TENANT_ID: ${{ secrets.STORE_TENANT_ID }}
+          STORE_CLIENT_ID: ${{ secrets.STORE_CLIENT_ID }}
+          STORE_CLIENT_SECRET: ${{ secrets.STORE_CLIENT_SECRET }}
+        run: |
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "::error::Microsoft Store submissions must run from main."
+            exit 1
+          fi
+          python3 scripts/publish_store_update.py msix "$PACKAGE_VERSION"
